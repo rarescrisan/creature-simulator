@@ -28,9 +28,11 @@
 //   9. Biomes: the terrain is vertex-colored by altitude — gray-green in
 //      the low valleys, fading to rocky gray-brown on the high hills.
 //  10. Survival: every creature has 0-100 energy that drains over time
-//      (faster while hopping). White food spheres spawn on the terrain
-//      every few seconds; a hungry creature (energy < 60) hops toward the
-//      nearest food and eats it for +30. Each creature shows its energy as
+//      (faster while hopping). Food spawns on the terrain every few
+//      seconds in three varieties — white (+30), red (+15), green (+45);
+//      red and green only occur in the wild, never from the player. A
+//      hungry creature (energy < 60) hops toward the nearest food and
+//      eats it. Each creature shows its energy as
 //      a tiny floating bar; below 10 energy it flashes, and at 0 it dies —
 //      fading out and leaving the world.
 //  11. Herding: creatures spawn in herds of 10, and at every hop each one
@@ -118,7 +120,11 @@ const ENERGY_IDLE_DRAIN = 0.8; //  energy/sec just for being alive
 const ENERGY_MOVE_DRAIN = 3.0; //  EXTRA energy/sec while airborne — moving costs
 const HUNGRY_THRESHOLD = 60; //    below this, seek food instead of wandering
 const CRITICAL_THRESHOLD = 10; //  below this, flash as a warning
-const FOOD_ENERGY = 30; //         energy restored per food eaten (capped at 100)
+const FOOD_ENERGY = 30; //         energy in a regular WHITE food (cap still 100)
+// The wild-only varieties, derived from the white value so retuning one
+// number retunes all three: red is 50% less, green is 50% more.
+const FOOD_ENERGY_RED = FOOD_ENERGY * 0.5; //   15 — poor pickings
+const FOOD_ENERGY_GREEN = FOOD_ENERGY * 1.5; // 45 — a lucky find
 const FOOD_SPAWN_INTERVAL = 2.5; // seconds between new food spawns
 const FOOD_MAX = 50; //            food on the ground never exceeds this
 const EAT_DISTANCE = 1.2; //       how close counts as "touching" a food
@@ -385,17 +391,50 @@ export default function WorldPage() {
       // settled — creatures don't chase food that's still in the air.
       const fallingFoods = [];
       const foodGeometry = new THREE.SphereGeometry(0.22, 6, 4); // faceted pellet
-      const foodMaterial = new THREE.MeshStandardMaterial({
+
+      // Three varieties, one material each (still shared across all pellets
+      // of that color). Each pellet carries its own energy value in
+      // userData — Three.js's designated pouch for app data on an object —
+      // so the eating code just reads the pellet's worth off the mesh.
+      const foodMaterialWhite = new THREE.MeshStandardMaterial({
         color: 0xffffff,
         flatShading: true,
       });
+      const foodMaterialRed = new THREE.MeshStandardMaterial({
+        color: 0xe25b5b,
+        flatShading: true,
+      });
+      const foodMaterialGreen = new THREE.MeshStandardMaterial({
+        color: 0x58c85f,
+        flatShading: true,
+      });
+
       let foodTimer = 0; // accumulates frame time; spawns when it fills up
 
+      // The NATURAL spawner is the only source of red and green food — the
+      // player's E key always conjures plain white (see tossFood).
       function spawnFood() {
         if (foods.length >= FOOD_MAX) return; // don't flood the world
         const x = (Math.random() - 0.5) * 200;
         const z = (Math.random() - 0.5) * 200;
-        const food = new THREE.Mesh(foodGeometry, foodMaterial);
+
+        // Weighted variety roll on a single 0..1 number:
+        //   0.0 - 0.6  white (the staple, 60%)
+        //   0.6 - 0.8  red   (20%)
+        //   0.8 - 1.0  green (20%)
+        const roll = Math.random();
+        let material = foodMaterialWhite;
+        let energy = FOOD_ENERGY;
+        if (roll >= 0.8) {
+          material = foodMaterialGreen;
+          energy = FOOD_ENERGY_GREEN;
+        } else if (roll >= 0.6) {
+          material = foodMaterialRed;
+          energy = FOOD_ENERGY_RED;
+        }
+
+        const food = new THREE.Mesh(foodGeometry, material);
+        food.userData.energy = energy; // the pellet remembers its own worth
         // Sit the pellet on the surface (its radius keeps it poking out).
         food.position.set(x, groundHeightAt(x, z) + 0.2, z);
         scene.add(food);
@@ -735,7 +774,10 @@ export default function WorldPage() {
       // Player-tossed pellets deliberately ignore FOOD_MAX: that cap
       // paces the AUTOMATIC spawner; a deliberate keypress always works.
       function tossFood() {
-        const food = new THREE.Mesh(foodGeometry, foodMaterial);
+        // Always the plain white staple — the rarer red/green varieties
+        // exist only in the wild, from the natural spawner.
+        const food = new THREE.Mesh(foodGeometry, foodMaterialWhite);
+        food.userData.energy = FOOD_ENERGY;
         // "In front" = along the facing direction — the same sin/cos-of-yaw
         // math that drives walking forward.
         food.position.set(
@@ -1324,9 +1366,13 @@ export default function WorldPage() {
                   foods[f].position.z
                 );
                 scene.remove(foods[f]);
+                // Each pellet carries its own worth (white 30, red 15,
+                // green 45) — read it before the splice discards the mesh.
+                c.energy = Math.min(
+                  100,
+                  c.energy + foods[f].userData.energy
+                );
                 foods.splice(f, 1);
-                // +30 energy, but never above full.
-                c.energy = Math.min(100, c.energy + FOOD_ENERGY);
                 break; // one food per bite
               }
             }
