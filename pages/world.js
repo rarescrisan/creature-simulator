@@ -41,7 +41,10 @@
 //      personal space (separation) — so herds clump but never pile up.
 //      Hunger overrides herding: a hungry creature breaks away for food,
 //      and the pull of the herd brings it back once it has eaten.
-//  12. Predators: two makePredator hunters roam the hills. They drain
+//  12. Reproduction: while a species is below its population cap (50
+//      creatures, 6 predators), every living member has a small chance
+//      each second to duplicate, the newborn appearing beside its parent.
+//  13. Predators: two makePredator hunters roam the hills. They drain
 //      energy a bit slower than creatures, and every hop homes in on the
 //      nearest living creature. Their energy bars are violet (creatures'
 //      are green-to-red), and a dashboard in the corner counts the
@@ -78,9 +81,21 @@ const FOOD_SETTLE_SPEED = 1.2; // impacts slower than this stop bouncing
 const FLEE_HOPS = 5; //      panic hops a struck predator makes before hunting again
 const SWING_TIME = 0.35; //  seconds the attack arm-swing lasts
 const SPARKLE_TIME = 0.8; // seconds the feed sparkle lives
-const CREATURE_COUNT = 40;
+const CREATURE_COUNT = 40; // how many creatures the world STARTS with
+const CREATURE_MAX = 50; //  reproduction stops at this population
 const TREE_COUNT = 30;
 const ROCK_COUNT = 15;
+
+// ---------------------------------------------------------------------------
+// Reproduction
+// ---------------------------------------------------------------------------
+// While a species is below its cap, every living member rolls this chance
+// PER SECOND to duplicate (the animate loop multiplies by dt, so the odds
+// are frame-rate independent — same trick as the drain rates, applied to
+// probability). Note the effective birth rate scales with population:
+// 40 creatures rolling 0.008/sec ≈ one birth every ~3 seconds.
+const CREATURE_DUPLICATE_CHANCE = 0.008;
+const PREDATOR_DUPLICATE_CHANCE = 0.01;
 
 // Terrain dimensions — used both to build the mesh and to look up heights.
 const TERRAIN_SIZE = 240; //    world units on each side
@@ -151,7 +166,8 @@ const HERD_TURN = 0.65;
 // ---------------------------------------------------------------------------
 // Predator tuning
 // ---------------------------------------------------------------------------
-const PREDATOR_COUNT = 2;
+const PREDATOR_COUNT = 2; // how many predators the world STARTS with
+const PREDATOR_MAX = 6; //  reproduction stops at this population
 // Predators burn energy a bit slower than creatures (0.8 idle / 3.0 moving).
 const PREDATOR_IDLE_DRAIN = 0.5;
 const PREDATOR_MOVE_DRAIN = 2.0;
@@ -527,6 +543,43 @@ export default function WorldPage() {
       //   heading   — compass direction (radians) it faces and hops toward.
       const creatures = [];
 
+      // spawnCreature(x, z): build one friendly creature at a spot. Shared
+      // by the initial herd population below AND by reproduction in the
+      // animate loop — a newborn is simply a spawn beside its parent.
+      function spawnCreature(x, z) {
+        const group = makeCreature(0x44aa88, 1);
+        const heading = Math.random() * Math.PI * 2;
+
+        // Plant the feet on the surface (see FOOT_OFFSET at the top).
+        group.position.set(x, groundHeightAt(x, z) + FOOT_OFFSET, z);
+        group.rotation.y = heading; // random facing — no eerie formations
+        scene.add(group);
+
+        // Every creature gets its own energy bar. The bar is added to the
+        // SCENE, not to the creature group — the group spins to face each
+        // hop's heading, and the bar must not.
+        const { bar, fill } = makeEnergyBar();
+        bar.position.set(x, group.position.y + 1.5, z);
+        scene.add(bar);
+
+        creatures.push({
+          group,
+          bar,
+          fill,
+          heading,
+          velocity: new THREE.Vector3(0, 0, 0),
+          airborne: false,
+          // Random first rest so a group never moves in unison.
+          restTimer: Math.random() * REST_TIME_MAX,
+          // Varied starting energy, so hunger arrives at staggered times
+          // instead of everyone starving at once.
+          energy: 60 + Math.random() * 40,
+          dying: false, //       true once energy hits 0 — fading out
+          fadeTimer: 0, //       seconds of fade remaining while dying
+          fadeMaterials: null, // every material to fade, filled at death
+        });
+      }
+
       // ---- Pick well-separated herd centers ----
       // Centers land in the middle of the terrain, at least 40 units apart
       // (so the herds read as distinct groups on the landscape) and clear
@@ -561,41 +614,10 @@ export default function WorldPage() {
         // angle and a random distance out from the middle.
         const angle = Math.random() * Math.PI * 2;
         const radius = 1.5 + Math.random() * HERD_SPAWN_RADIUS;
-        const x = center.x + Math.sin(angle) * radius;
-        const z = center.z + Math.cos(angle) * radius;
-
-        const group = makeCreature(0x44aa88, 1);
-        const heading = Math.random() * Math.PI * 2;
-
-        // Plant the feet on the surface (see FOOT_OFFSET at the top).
-        group.position.set(x, groundHeightAt(x, z) + FOOT_OFFSET, z);
-        group.rotation.y = heading; // random facing — no eerie formations
-
-        scene.add(group);
-
-        // Every creature gets its own energy bar. The bar is added to the
-        // SCENE, not to the creature group — the group spins to face each
-        // hop's heading, and the bar must stay put to face the camera.
-        const { bar, fill } = makeEnergyBar();
-        bar.position.set(x, group.position.y + 1.5, z);
-        scene.add(bar);
-
-        creatures.push({
-          group,
-          bar,
-          fill,
-          heading,
-          velocity: new THREE.Vector3(0, 0, 0),
-          airborne: false,
-          // Random first rest so the whole herd doesn't hop in unison.
-          restTimer: Math.random() * REST_TIME_MAX,
-          // Varied starting energy, so hunger arrives at staggered times
-          // instead of the whole herd starving at once.
-          energy: 60 + Math.random() * 40,
-          dying: false, //       true once energy hits 0 — fading out
-          fadeTimer: 0, //       seconds of fade remaining while dying
-          fadeMaterials: null, // every material to fade, filled at death
-        });
+        spawnCreature(
+          center.x + Math.sin(angle) * radius,
+          center.z + Math.cos(angle) * radius
+        );
       }
 
       // =====================================================================
@@ -604,14 +626,10 @@ export default function WorldPage() {
       // Predators carry the same physics/energy state shape as creatures,
       // so the death helpers and hop math work identically on both.
       const predators = [];
-      for (let i = 0; i < PREDATOR_COUNT; i++) {
-        let x, z;
-        do {
-          x = (Math.random() - 0.5) * 160;
-          z = (Math.random() - 0.5) * 160;
-          // Don't spawn a hunter right on top of the player.
-        } while (Math.hypot(x - 0, z - 26) < 20);
 
+      // spawnPredator(x, z): build one hunter at a spot. Shared by the
+      // initial spawns below and by reproduction in the animate loop.
+      function spawnPredator(x, z) {
         const group = makePredator(0x8b1e3f, 1); // same dark red as the gallery
         const heading = Math.random() * Math.PI * 2;
         group.position.set(x, groundHeightAt(x, z) + PREDATOR_FOOT_OFFSET, z);
@@ -639,6 +657,16 @@ export default function WorldPage() {
           fadeMaterials: null,
           fleeHops: 0, // > 0 while scared: hops left to spend running away
         });
+      }
+
+      for (let i = 0; i < PREDATOR_COUNT; i++) {
+        let x, z;
+        do {
+          x = (Math.random() - 0.5) * 160;
+          z = (Math.random() - 0.5) * 160;
+          // Don't spawn a hunter right on top of the player.
+        } while (Math.hypot(x - 0, z - 26) < 20);
+        spawnPredator(x, z);
       }
 
       // =====================================================================
@@ -1211,6 +1239,24 @@ export default function WorldPage() {
             continue;
           }
 
+          // ---- Reproduction ----
+          // While the species is under its cap, every living creature
+          // rolls a small chance each frame (per-second odds × dt, so
+          // frame rate doesn't change the birth rate). A newborn appears
+          // right beside its parent — which quietly grows the herd, since
+          // it inherits the neighborhood and the flocking pulls it in.
+          // The backward loop never revisits appended entries this frame,
+          // so a newborn can't itself reproduce until the next frame.
+          if (
+            creatures.length < CREATURE_MAX &&
+            Math.random() < CREATURE_DUPLICATE_CHANCE * dt
+          ) {
+            spawnCreature(
+              body.position.x + (Math.random() - 0.5) * 3,
+              body.position.z + (Math.random() - 0.5) * 3
+            );
+          }
+
           const hungry = c.energy < HUNGRY_THRESHOLD;
 
           // ---- Critical warning: flash on and off ----
@@ -1432,6 +1478,17 @@ export default function WorldPage() {
           if (p.energy <= 0) {
             startDying(p);
             continue;
+          }
+
+          // ---- Reproduction: same per-second dice as the creatures ----
+          if (
+            predators.length < PREDATOR_MAX &&
+            Math.random() < PREDATOR_DUPLICATE_CHANCE * dt
+          ) {
+            spawnPredator(
+              body.position.x + (Math.random() - 0.5) * 4,
+              body.position.z + (Math.random() - 0.5) * 4
+            );
           }
 
           // Critical flash — same 4-per-second strobe as the creatures.
