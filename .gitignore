@@ -1,0 +1,12 @@
+# Dependencies (restored with `npm install`)
+node_modules/
+
+# Next.js build output
+.next/
+out/
+
+# Local environment files
+.env*.local
+
+# OS cruft
+.DS_Store

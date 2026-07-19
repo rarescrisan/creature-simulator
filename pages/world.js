@@ -1,0 +1,1513 @@
+// pages/world.js
+//
+// The world page (served at http://localhost:3000/world).
+//
+// The environment the creatures inhabit, explored in first person:
+//   1. A low-poly terrain — a big plane whose vertices are pushed up and
+//      down to form gentle hills, flat-shaded so every triangle is visible.
+//   2. Sky-blue background + matching fog so hills dissolve at the horizon.
+//   3. A bright directional "sun" plus soft ambient fill light.
+//   4. A playable character — a dark stick figure driven in THIRD person:
+//      click to lock the pointer, mouse to steer, WASD to walk. The
+//      character stays glued to the terrain, and the camera follows from
+//      behind and slightly above. Two abilities: E feeds the nearest
+//      creature within arm's reach (+30 energy, confirmed by a green
+//      sparkle), and F strikes the nearest predator (-10 energy), scaring
+//      it into fleeing directly away for several hops — with an arm swing
+//      to sell the hit.
+//   5. A small white crosshair fixed at screen center.
+//   6. 40 friendly creatures scattered across the hills, each one snapped
+//      down so its feet rest exactly on the ground surface.
+//   7. Hop physics: every creature has a velocity vector, gravity pulls it
+//      down each frame, and it travels by hopping in parabolic arcs —
+//      launch up-and-forward, arc through the air, land on the terrain.
+//   8. Scenery: 30 low-poly trees (cylinder trunk + cone top) and 15 gray
+//      squashed-sphere rocks, each planted ON the ground surface.
+//   9. Biomes: the terrain is vertex-colored by altitude — gray-green in
+//      the low valleys, fading to rocky gray-brown on the high hills.
+//  10. Survival: every creature has 0-100 energy that drains over time
+//      (faster while hopping). White food spheres spawn on the terrain
+//      every few seconds; a hungry creature (energy < 60) hops toward the
+//      nearest food and eats it for +30. Each creature shows its energy as
+//      a tiny floating bar; below 10 energy it flashes, and at 0 it dies —
+//      fading out and leaving the world.
+//  11. Herding: creatures spawn in herds of 10, and at every hop each one
+//      steers toward the average position of neighbors within a medium
+//      radius (cohesion) while pushing away from anyone inside its small
+//      personal space (separation) — so herds clump but never pile up.
+//      Hunger overrides herding: a hungry creature breaks away for food,
+//      and the pull of the herd brings it back once it has eaten.
+//  12. Predators: two makePredator hunters roam the hills. They drain
+//      energy a bit slower than creatures, and every hop homes in on the
+//      nearest living creature. Their energy bars are violet (creatures'
+//      are green-to-red), and a dashboard in the corner counts the
+//      populations.
+
+import { useEffect, useRef } from "react";
+import { makeCreature, makePredator } from "../lib/creatures";
+
+// Same CDN build of Three.js used by the creatures page (r128, the classic
+// UMD build that attaches a global `window.THREE`).
+const THREE_CDN_URL =
+  "https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js";
+
+// ---------------------------------------------------------------------------
+// Tuning constants for the first-person controller
+// ---------------------------------------------------------------------------
+const PLAYER_WALK_SPEED = 10; //  world units per second
+const CAMERA_DISTANCE = 7; //     how far the third-person camera trails behind
+const MOUSE_SENSITIVITY = 0.0022; // radians of turn per pixel of mouse motion
+
+// ---------------------------------------------------------------------------
+// Player abilities
+// ---------------------------------------------------------------------------
+const ARM_REACH = 3.0; //    max distance for feeding or attacking
+const FEED_ENERGY = 30; //   energy the E ability gives a creature
+const ATTACK_DAMAGE = 10; // energy the F ability takes from a predator
+const FLEE_HOPS = 5; //      panic hops a struck predator makes before hunting again
+const SWING_TIME = 0.35; //  seconds the attack arm-swing lasts
+const SPARKLE_TIME = 0.8; // seconds the feed sparkle lives
+const CREATURE_COUNT = 40;
+const TREE_COUNT = 30;
+const ROCK_COUNT = 15;
+
+// Terrain dimensions — used both to build the mesh and to look up heights.
+const TERRAIN_SIZE = 240; //    world units on each side
+const TERRAIN_SEGMENTS = 64; // grid squares along each side
+
+// ---------------------------------------------------------------------------
+// Physics tuning for the creatures' hops
+// ---------------------------------------------------------------------------
+// GRAVITY is downward acceleration in units/second². Earth is 9.8, but game
+// gravity usually runs 2-3x stronger — realistic gravity feels floaty and
+// slow at this scale. 25 gives quick, bouncy little hops.
+//
+// These three numbers fully determine the hop's shape:
+//   time in the air     = 2 * HOP_UP_SPEED / GRAVITY          ≈ 0.52s
+//   peak height         = HOP_UP_SPEED² / (2 * GRAVITY)       ≈ 0.85 units
+//   distance per hop    = HOP_FORWARD_SPEED * time in the air ≈ 1.8 units
+const GRAVITY = 25;
+const HOP_UP_SPEED = 6.5; //      upward launch speed (units/sec)
+const HOP_FORWARD_SPEED = 3.5; // forward launch speed (units/sec)
+
+// How long a creature stands still between hops (randomized in this range).
+const REST_TIME_MIN = 0.5;
+const REST_TIME_MAX = 2.5;
+
+// A creature group's origin is its body center; its feet end 1.45 units
+// below that (makeCreature's proportions at size 1). Planting at 1.42 sinks
+// the feet ~3cm, so on sloped triangles the uphill feet bite into the
+// ground instead of the downhill feet floating.
+const FOOT_OFFSET = 1.42;
+
+// ---------------------------------------------------------------------------
+// Survival tuning — energy, food, death
+// ---------------------------------------------------------------------------
+const ENERGY_IDLE_DRAIN = 0.8; //  energy/sec just for being alive
+const ENERGY_MOVE_DRAIN = 3.0; //  EXTRA energy/sec while airborne — moving costs
+const HUNGRY_THRESHOLD = 60; //    below this, seek food instead of wandering
+const CRITICAL_THRESHOLD = 10; //  below this, flash as a warning
+const FOOD_ENERGY = 30; //         energy restored per food eaten (capped at 100)
+const FOOD_SPAWN_INTERVAL = 2.5; // seconds between new food spawns
+const FOOD_MAX = 50; //            food on the ground never exceeds this
+const EAT_DISTANCE = 1.2; //       how close counts as "touching" a food
+const DEATH_FADE_TIME = 1.5; //    seconds to fade out after energy hits 0
+
+// ---------------------------------------------------------------------------
+// Herding tuning
+// ---------------------------------------------------------------------------
+const HERD_COUNT = 4; //        CREATURE_COUNT / HERD_COUNT = 10 per herd
+const HERD_SPAWN_RADIUS = 8; // how spread out a herd starts around its center
+const HERD_RADIUS = 18; //      "my herd" = every creature within this distance
+const PERSONAL_SPACE = 2.5; //  anyone closer than this gets pushed away from
+// How the two urges are weighed against each other. Separation pushes are
+// ~1/distance in size (small numbers), so they need a big multiplier to
+// out-shout cohesion at close range — which is exactly the behavior we
+// want: cohesion rules from afar, separation rules up close.
+const COHESION_WEIGHT = 1.0;
+const SEPARATION_WEIGHT = 12.0;
+// 0..1: how far each hop turns toward the herd's pull. 1 would snap
+// instantly (robotic); 0.65 turns most of the way — gentle but decisive.
+const HERD_TURN = 0.65;
+
+// ---------------------------------------------------------------------------
+// Predator tuning
+// ---------------------------------------------------------------------------
+const PREDATOR_COUNT = 2;
+// Predators burn energy a bit slower than creatures (0.8 idle / 3.0 moving).
+const PREDATOR_IDLE_DRAIN = 0.5;
+const PREDATOR_MOVE_DRAIN = 2.0;
+// Hunters barely pause between hops — always stalking.
+const PREDATOR_REST_MIN = 0.4;
+const PREDATOR_REST_MAX = 1.0;
+// makePredator's bent legs are shorter than the friendly creature's straight
+// ones: its feet end ~1.26 units below the group origin (vs 1.45), so it
+// needs its own planting offset.
+const PREDATOR_FOOT_OFFSET = 1.26;
+// Violet fill for predator energy bars — tells hunter from hunted at a
+// glance (creature bars sweep green -> red with their energy level).
+const PREDATOR_BAR_COLOR = 0xcc44dd;
+
+export default function WorldPage() {
+  // Stable handle to the <div> below, so we can attach the WebGL <canvas>.
+  const mountRef = useRef(null);
+  // Handle to the dashboard overlay — the render loop writes the population
+  // counts into it directly (see the Dashboard section in animate).
+  const statsRef = useRef(null);
+
+  // Runs once, browser-only (Next.js also evaluates this file on the server,
+  // where there is no window/document — effects keep the WebGL code safe).
+  useEffect(() => {
+    let renderer = null;
+    let animationFrameId = null;
+    let onWindowResize = null;
+    // Handles to the control listeners, so cleanup can remove them all.
+    let onCanvasClick = null;
+    let onPointerLockChange = null;
+    let onMouseMove = null;
+    let onKeyDown = null;
+    let onKeyUp = null;
+
+    const script = document.createElement("script");
+    script.src = THREE_CDN_URL;
+
+    script.onload = () => {
+      if (!mountRef.current) return; // guard against dev-mode double mount
+
+      const THREE = window.THREE;
+
+      // =====================================================================
+      // Scene, sky, and fog
+      // =====================================================================
+      // One color is shared by the background AND the fog. That's the trick
+      // that makes distant hills appear to dissolve into the sky: as fog
+      // fades geometry toward the fog color, it becomes indistinguishable
+      // from the backdrop behind it.
+      const SKY_COLOR = 0x9ecfe8; // soft sky blue
+
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color(SKY_COLOR);
+      // Fog(color, near, far): objects are untouched up to `near` units from
+      // the camera, then fade linearly until fully swallowed at `far`.
+      scene.fog = new THREE.Fog(SKY_COLOR, 30, 110);
+
+      // =====================================================================
+      // Camera
+      // =====================================================================
+      const camera = new THREE.PerspectiveCamera(
+        70,
+        window.innerWidth / window.innerHeight,
+        0.1,
+        500 // far plane comfortably beyond the fog's far distance
+      );
+      // The camera is third-person now: every frame the animate loop places
+      // it behind and above the player and aims it at them with lookAt(), so
+      // there's no manual rotation setup — just a rough starting spot.
+      camera.position.set(0, 9, 33);
+
+      renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.setPixelRatio(window.devicePixelRatio);
+      mountRef.current.appendChild(renderer.domElement);
+
+      // =====================================================================
+      // Terrain — a big subdivided plane with displaced vertices
+      // =====================================================================
+      // 240x240 world units, divided into a 64x64 grid of quads (each quad =
+      // 2 triangles). Fewer segments = bigger, chunkier triangles.
+      const terrainGeometry = new THREE.PlaneGeometry(
+        TERRAIN_SIZE,
+        TERRAIN_SIZE,
+        TERRAIN_SEGMENTS,
+        TERRAIN_SEGMENTS
+      );
+
+      // PlaneGeometry is born standing upright (facing +z). Rotating the
+      // GEOMETRY -90° around x lays it flat like a floor, and means the
+      // vertex coordinates below use y as "up" — much easier to reason about.
+      terrainGeometry.rotateX(-Math.PI / 2);
+
+      // Push every vertex up or down. Two ingredients:
+      //   - hills:  overlapping sine/cosine waves at different frequencies
+      //             and phases. Smooth, rolling, and deterministic — this is
+      //             what gives the terrain its large-scale shape.
+      //   - jitter: a small Math.random() offset per vertex. This is what
+      //             crinkles the surface so each triangle catches the light
+      //             at its own angle. (Unlike the creatures' sphere, a plane
+      //             has no duplicated seam vertices, so pure randomness is
+      //             safe here — there's nothing to tear apart.)
+      // Every vertex's final height is ALSO recorded in this array, in the
+      // same row-major order the plane's vertices are laid out
+      // (index = row * (TERRAIN_SEGMENTS + 1) + column). groundHeightAt()
+      // below uses it to answer "how high is the ground here?" instantly.
+      const positions = terrainGeometry.attributes.position;
+      const vertexHeights = new Float32Array(positions.count);
+      for (let i = 0; i < positions.count; i++) {
+        const x = positions.getX(i);
+        const z = positions.getZ(i);
+
+        const hills =
+          Math.sin(x * 0.06) * Math.cos(z * 0.05) * 2.2 + // medium bumps
+          Math.sin(x * 0.02 + 1.7) * Math.sin(z * 0.03) * 3.2; // broad swells
+
+        const jitter = (Math.random() - 0.5) * 0.7;
+
+        vertexHeights[i] = hills + jitter;
+        positions.setY(i, vertexHeights[i]);
+      }
+
+      // The plane's normals still say "perfectly flat" — recompute them so
+      // lighting matches the new hilly surface.
+      terrainGeometry.computeVertexNormals();
+
+      // =====================================================================
+      // Biome coloring — paint each vertex by its altitude
+      // =====================================================================
+      // Instead of one material color for the whole terrain, we give every
+      // VERTEX its own color (a "color" buffer attribute: r,g,b per vertex).
+      // The GPU blends vertex colors across each triangle, so triangles that
+      // straddle a biome boundary fade smoothly between the two.
+      const LOW_COLOR = new THREE.Color(0x6b7d5e); //  gray-green valley grass
+      const HIGH_COLOR = new THREE.Color(0x8a7663); // rocky gray-brown peaks
+
+      const terrainColors = new Float32Array(positions.count * 3);
+      const vertexColor = new THREE.Color(); // scratch color, reused per vertex
+      for (let i = 0; i < positions.count; i++) {
+        // Map this vertex's height to a 0..1 blend factor:
+        //   y <= 1.0  ->  t = 0   (pure valley green)
+        //   y >= 4.5  ->  t = 1   (pure rocky brown — only the tallest crests)
+        //   in between -> a proportional mix.
+        // The hills peak around 5.4, so full-rock stays rare and special.
+        const t = Math.min(1, Math.max(0, (vertexHeights[i] - 1.0) / 3.5));
+
+        // lerp = linear interpolation: start at LOW and slide toward HIGH
+        // by t. (t=0.5 would be an even 50/50 blend of the two colors.)
+        vertexColor.copy(LOW_COLOR).lerp(HIGH_COLOR, t);
+
+        terrainColors[i * 3 + 0] = vertexColor.r;
+        terrainColors[i * 3 + 1] = vertexColor.g;
+        terrainColors[i * 3 + 2] = vertexColor.b;
+      }
+      terrainGeometry.setAttribute(
+        "color",
+        new THREE.BufferAttribute(terrainColors, 3)
+      );
+
+      const terrain = new THREE.Mesh(
+        terrainGeometry,
+        new THREE.MeshStandardMaterial({
+          // vertexColors tells the material to read the color attribute we
+          // just built. The material's own color stays default white, which
+          // multiplies to "no tint" — the vertex colors show through as-is.
+          vertexColors: true,
+          flatShading: true, // one lighting value per triangle: the low-poly look
+        })
+      );
+      scene.add(terrain);
+
+      // =====================================================================
+      // groundHeightAt(x, z) — the height of the terrain SURFACE at any point
+      // =====================================================================
+      // The jitter above is random, so no formula can reproduce the final
+      // surface — it has to be looked up. The renderer draws each grid
+      // square as TWO triangles, and a triangle is perfectly flat, so the
+      // surface height anywhere inside one is a linear blend of its three
+      // corner heights. We find the square, find which of its two triangles
+      // the point is in, and blend — the answer matches the drawn surface
+      // exactly, which is what keeps feet ON the ground.
+      //
+      // This costs a few array reads no matter how big the terrain is. That
+      // matters because the camera AND every airborne creature ask for the
+      // ground height every single frame — raycasting against the mesh would
+      // give the same answer but scans thousands of triangles per query.
+      const CELL = TERRAIN_SIZE / TERRAIN_SEGMENTS; // width of one grid square
+      const HALF = TERRAIN_SIZE / 2;
+      const ROW = TERRAIN_SEGMENTS + 1; // vertices per row (one more than squares!)
+
+      function groundHeightAt(x, z) {
+        // World coordinates -> fractional grid coordinates (0..SEGMENTS).
+        const fx = (x + HALF) / CELL;
+        const fz = (z + HALF) / CELL;
+        // Which square are we above (clamped so edges don't read off-grid)...
+        const ix = Math.max(0, Math.min(TERRAIN_SEGMENTS - 1, Math.floor(fx)));
+        const iz = Math.max(0, Math.min(TERRAIN_SEGMENTS - 1, Math.floor(fz)));
+        // ...and how far across it, 0..1 on each axis?
+        const tx = fx - ix;
+        const tz = fz - iz;
+
+        // The heights of the square's four corner vertices.
+        const h00 = vertexHeights[iz * ROW + ix]; //           near-left
+        const h10 = vertexHeights[iz * ROW + ix + 1]; //       near-right
+        const h01 = vertexHeights[(iz + 1) * ROW + ix]; //     far-left
+        const h11 = vertexHeights[(iz + 1) * ROW + ix + 1]; // far-right
+
+        // PlaneGeometry splits each square along the diagonal where
+        // tx + tz = 1. Pick the triangle the point is actually in, then
+        // blend: start at one corner and add the height change along each
+        // edge, scaled by how far across the triangle we are.
+        if (tx + tz <= 1) {
+          return h00 + (h10 - h00) * tx + (h01 - h00) * tz;
+        }
+        return h11 + (h01 - h11) * (1 - tx) + (h10 - h11) * (1 - tz);
+      }
+
+      // =====================================================================
+      // Lights
+      // =====================================================================
+      // The sun: a bright directional light, warm-tinted like late afternoon.
+      const sun = new THREE.DirectionalLight(0xfff2d0, 1.1);
+      sun.position.set(60, 80, 20);
+      scene.add(sun);
+
+      // Soft ambient fill, tinted slightly blue like light bounced from the
+      // sky, so the shadowed sides of hills stay airy instead of black.
+      scene.add(new THREE.AmbientLight(0xbfd4e5, 0.5));
+
+      // =====================================================================
+      // Food — small white spheres that appear on the terrain over time
+      // =====================================================================
+      // All food shares ONE geometry and ONE material — 50 meshes reusing
+      // the same data is far cheaper than 50 copies of it.
+      const foods = []; // the food meshes currently sitting on the ground
+      const foodGeometry = new THREE.SphereGeometry(0.22, 6, 4); // faceted pellet
+      const foodMaterial = new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        flatShading: true,
+      });
+      let foodTimer = 0; // accumulates frame time; spawns when it fills up
+
+      function spawnFood() {
+        if (foods.length >= FOOD_MAX) return; // don't flood the world
+        const x = (Math.random() - 0.5) * 200;
+        const z = (Math.random() - 0.5) * 200;
+        const food = new THREE.Mesh(foodGeometry, foodMaterial);
+        // Sit the pellet on the surface (its radius keeps it poking out).
+        food.position.set(x, groundHeightAt(x, z) + 0.2, z);
+        scene.add(food);
+        foods.push(food);
+      }
+
+      // A starter batch, so the first hungry creatures have targets before
+      // the spawn clock has produced anything.
+      for (let i = 0; i < 8; i++) spawnFood();
+
+      // =====================================================================
+      // Energy bars — a tiny HUD bar floating above each creature
+      // =====================================================================
+      // Two flat rectangles: a dark backing plate and a colored fill.
+      // MeshBasicMaterial ignores all lighting, so the bar stays uniformly
+      // bright and readable from any angle — like UI, not like an object.
+      //
+      // The fill's geometry is shifted so its origin sits at its LEFT edge.
+      // Scaling x then shrinks the bar toward the left like a real meter;
+      // without the shift it would deflate from both ends toward the middle.
+      function makeEnergyBar() {
+        const bar = new THREE.Group();
+
+        const back = new THREE.Mesh(
+          new THREE.PlaneGeometry(0.95, 0.16),
+          new THREE.MeshBasicMaterial({ color: 0x1c1c1c })
+        );
+
+        const fillGeometry = new THREE.PlaneGeometry(0.88, 0.1);
+        fillGeometry.translate(0.44, 0, 0); // move origin to the left edge
+        const fill = new THREE.Mesh(
+          fillGeometry,
+          new THREE.MeshBasicMaterial({ color: 0x44dd44 })
+        );
+        // Anchor the left edge where the backing's left edge is, and float
+        // 0.01 in front of the backing so the two planes never z-fight.
+        fill.position.set(-0.44, 0, 0.01);
+
+        bar.add(back, fill);
+        return { bar, fill };
+      }
+
+      // =====================================================================
+      // Death helpers — shared by creatures and predators
+      // =====================================================================
+      // startDying(animal): flip an animal into its fade-out. Collects each
+      // unique material it uses (a Set, because several parts share one dark
+      // material) and switches them to transparent so opacity can fade them.
+      function startDying(animal) {
+        animal.dying = true;
+        animal.fadeTimer = DEATH_FADE_TIME;
+        animal.group.visible = true; // stop any flashing; fade from fully shown
+        animal.bar.visible = true;
+        const materials = new Set();
+        animal.group.traverse((obj) => obj.material && materials.add(obj.material));
+        animal.bar.traverse((obj) => obj.material && materials.add(obj.material));
+        animal.fadeMaterials = [...materials];
+        for (const material of animal.fadeMaterials) {
+          material.transparent = true;
+        }
+      }
+
+      // updateDying(animal, dt): advance the fade one frame. fadeTimer walks
+      // DEATH_FADE_TIME -> 0, so the fraction maps opacity smoothly from 1
+      // (fully there) to 0 (gone). Returns true once the animal should be
+      // removed from its array — the caller owns the splice.
+      function updateDying(animal, dt) {
+        animal.fadeTimer -= dt;
+        const opacity = Math.max(animal.fadeTimer / DEATH_FADE_TIME, 0);
+        for (const material of animal.fadeMaterials) {
+          material.opacity = opacity;
+        }
+        if (animal.fadeTimer <= 0) {
+          scene.remove(animal.group);
+          scene.remove(animal.bar);
+          return true;
+        }
+        return false;
+      }
+
+      // =====================================================================
+      // Population — scatter friendly creatures across the hills
+      // =====================================================================
+      // Each creature is paired with its physics state:
+      //   velocity  — how far it moves per second, as a 3D vector. Zero
+      //               while resting; a hop launch sets it, gravity bends it.
+      //   airborne  — mid-hop (true) or standing on the ground (false)?
+      //   restTimer — seconds left to stand still before the next hop.
+      //   heading   — compass direction (radians) it faces and hops toward.
+      const creatures = [];
+
+      // ---- Pick well-separated herd centers ----
+      // Centers land in the middle of the terrain, at least 40 units apart
+      // (so the herds read as distinct groups on the landscape) and clear
+      // of the player's spawn point. Rejection sampling: roll a spot, keep
+      // it only if it satisfies the rules. The attempt cap guards against
+      // an unlucky streak looping forever — if it trips, the fallback
+      // below fills in unconstrained spots rather than hanging the page.
+      const herdCenters = [];
+      let attempts = 0;
+      while (herdCenters.length < HERD_COUNT && attempts++ < 500) {
+        const hx = (Math.random() - 0.5) * 160;
+        const hz = (Math.random() - 0.5) * 160;
+        if (Math.hypot(hx - 0, hz - 26) < 20) continue; // player spawn clear
+        if (herdCenters.some((h) => Math.hypot(h.x - hx, h.z - hz) < 40)) {
+          continue; // too close to another herd
+        }
+        herdCenters.push({ x: hx, z: hz });
+      }
+      while (herdCenters.length < HERD_COUNT) {
+        herdCenters.push({
+          x: (Math.random() - 0.5) * 160,
+          z: (Math.random() - 0.5) * 160,
+        });
+      }
+
+      for (let i = 0; i < CREATURE_COUNT; i++) {
+        // Deal creatures into herds in blocks: with 40 creatures and 4
+        // herds, i/10 rounds down to herd 0,0,...,1,1,... and so on.
+        const center = herdCenters[Math.floor(i / (CREATURE_COUNT / HERD_COUNT))];
+
+        // Scatter each member around its herd center: a random compass
+        // angle and a random distance out from the middle.
+        const angle = Math.random() * Math.PI * 2;
+        const radius = 1.5 + Math.random() * HERD_SPAWN_RADIUS;
+        const x = center.x + Math.sin(angle) * radius;
+        const z = center.z + Math.cos(angle) * radius;
+
+        const group = makeCreature(0x44aa88, 1);
+        const heading = Math.random() * Math.PI * 2;
+
+        // Plant the feet on the surface (see FOOT_OFFSET at the top).
+        group.position.set(x, groundHeightAt(x, z) + FOOT_OFFSET, z);
+        group.rotation.y = heading; // random facing — no eerie formations
+
+        scene.add(group);
+
+        // Every creature gets its own energy bar. The bar is added to the
+        // SCENE, not to the creature group — the group spins to face each
+        // hop's heading, and the bar must stay put to face the camera.
+        const { bar, fill } = makeEnergyBar();
+        bar.position.set(x, group.position.y + 1.5, z);
+        scene.add(bar);
+
+        creatures.push({
+          group,
+          bar,
+          fill,
+          heading,
+          velocity: new THREE.Vector3(0, 0, 0),
+          airborne: false,
+          // Random first rest so the whole herd doesn't hop in unison.
+          restTimer: Math.random() * REST_TIME_MAX,
+          // Varied starting energy, so hunger arrives at staggered times
+          // instead of the whole herd starving at once.
+          energy: 60 + Math.random() * 40,
+          dying: false, //       true once energy hits 0 — fading out
+          fadeTimer: 0, //       seconds of fade remaining while dying
+          fadeMaterials: null, // every material to fade, filled at death
+        });
+      }
+
+      // =====================================================================
+      // Predators — hunters stalking the herds
+      // =====================================================================
+      // Predators carry the same physics/energy state shape as creatures,
+      // so the death helpers and hop math work identically on both.
+      const predators = [];
+      for (let i = 0; i < PREDATOR_COUNT; i++) {
+        let x, z;
+        do {
+          x = (Math.random() - 0.5) * 160;
+          z = (Math.random() - 0.5) * 160;
+          // Don't spawn a hunter right on top of the player.
+        } while (Math.hypot(x - 0, z - 26) < 20);
+
+        const group = makePredator(0x8b1e3f, 1); // same dark red as the gallery
+        const heading = Math.random() * Math.PI * 2;
+        group.position.set(x, groundHeightAt(x, z) + PREDATOR_FOOT_OFFSET, z);
+        group.rotation.y = heading;
+        scene.add(group);
+
+        // Same bar design as the creatures, recolored violet at creation —
+        // predator bars never change hue, only length.
+        const { bar, fill } = makeEnergyBar();
+        fill.material.color.setHex(PREDATOR_BAR_COLOR);
+        bar.position.set(x, group.position.y + 1.2, z);
+        scene.add(bar);
+
+        predators.push({
+          group,
+          bar,
+          fill,
+          heading,
+          velocity: new THREE.Vector3(0, 0, 0),
+          airborne: false,
+          restTimer: Math.random() * PREDATOR_REST_MAX,
+          energy: 80 + Math.random() * 20,
+          dying: false,
+          fadeTimer: 0,
+          fadeMaterials: null,
+          fleeHops: 0, // > 0 while scared: hops left to spend running away
+        });
+      }
+
+      // =====================================================================
+      // The player — a stick figure you drive in third person
+      // =====================================================================
+      // Thin dark cylinders for legs, torso, and arms, plus a small faceted
+      // sphere head. Two structural choices worth noting:
+      //   - The group's origin is at the FEET (y=0), so gluing the figure
+      //     to the terrain is simply position.y = ground height.
+      //   - Each arm is a sub-GROUP pivoted at the shoulder, with the
+      //     cylinder hanging below the pivot. Rotating the group swings the
+      //     whole arm around the shoulder like a joint — that's what the
+      //     attack animation drives.
+      function makeStickFigure() {
+        const figure = new THREE.Group();
+        const material = new THREE.MeshStandardMaterial({
+          color: 0x2b2b2b,
+          flatShading: true,
+        });
+
+        // Every limb is the same thin 5-sided cylinder, just cut to length.
+        const limbGeometry = (length) =>
+          new THREE.CylinderGeometry(0.05, 0.05, length, 5);
+
+        // Legs: ground (y=0) up to the hips (y=0.8). Cylinders center on
+        // their origin, so a 0.8 leg sits at y=0.4 to span 0..0.8.
+        for (const side of [-1, 1]) {
+          const leg = new THREE.Mesh(limbGeometry(0.8), material);
+          leg.position.set(side * 0.12, 0.4, 0);
+          figure.add(leg);
+        }
+
+        // Torso: hips (0.8) to shoulders (1.5).
+        const torso = new THREE.Mesh(limbGeometry(0.7), material);
+        torso.position.y = 1.15;
+        figure.add(torso);
+
+        // Arms: pivot groups AT the shoulders, cylinders hanging below.
+        let rightArm = null;
+        for (const side of [-1, 1]) {
+          const shoulder = new THREE.Group();
+          shoulder.position.set(side * 0.24, 1.5, 0);
+          const arm = new THREE.Mesh(limbGeometry(0.65), material);
+          arm.position.y = -0.325; // hang the arm below the pivot point
+          shoulder.add(arm);
+          figure.add(shoulder);
+          if (side === 1) rightArm = shoulder; // the attack arm
+        }
+
+        // Head: a small faceted sphere above the shoulders.
+        const head = new THREE.Mesh(
+          new THREE.SphereGeometry(0.22, 6, 4),
+          material
+        );
+        head.position.y = 1.78;
+        figure.add(head);
+
+        return { figure, rightArm };
+      }
+
+      const { figure: player, rightArm } = makeStickFigure();
+      // Start where the first-person camera used to stand, facing the
+      // middle of the world (heading π = facing -z, same convention as the
+      // creatures: 0 faces +z).
+      player.position.set(0, groundHeightAt(0, 26), 26);
+      player.rotation.y = Math.PI;
+      scene.add(player);
+
+      let swingTimer = 0; // seconds left in the current attack arm-swing
+
+      // =====================================================================
+      // Sparkles — the little green "it worked" burst above a fed creature
+      // =====================================================================
+      const sparkles = [];
+      const sparkleGeometry = new THREE.OctahedronGeometry(0.09); // gem shape
+
+      function spawnSparkle(x, y, z) {
+        const group = new THREE.Group();
+        // One material PER burst (not shared like food) because the update
+        // below fades its opacity — a shared material would fade every
+        // active burst in lockstep.
+        const material = new THREE.MeshBasicMaterial({
+          color: 0x55ff77,
+          transparent: true,
+        });
+        // Three little gems, scattered slightly so it reads as a burst.
+        for (let i = 0; i < 3; i++) {
+          const bit = new THREE.Mesh(sparkleGeometry, material);
+          bit.position.set(
+            (Math.random() - 0.5) * 0.6,
+            Math.random() * 0.3,
+            (Math.random() - 0.5) * 0.6
+          );
+          group.add(bit);
+        }
+        group.position.set(x, y, z);
+        scene.add(group);
+        sparkles.push({ group, material, timer: SPARKLE_TIME });
+      }
+
+      // =====================================================================
+      // Abilities — E feeds, F attacks
+      // =====================================================================
+      // Both abilities need the same search: the nearest non-dying animal
+      // in a list within ARM_REACH of the player, or null if nobody's close
+      // enough. Seeding the "best distance so far" AT the reach limit means
+      // anything farther is never considered.
+      function nearestInReach(list) {
+        let nearest = null;
+        let nearestDistSq = ARM_REACH * ARM_REACH;
+        for (const animal of list) {
+          if (animal.dying) continue;
+          const dx = animal.group.position.x - player.position.x;
+          const dz = animal.group.position.z - player.position.z;
+          const distSq = dx * dx + dz * dz;
+          if (distSq < nearestDistSq) {
+            nearestDistSq = distSq;
+            nearest = animal;
+          }
+        }
+        return nearest;
+      }
+
+      // E — Feed: top up the nearest creature, confirm it with a sparkle.
+      function tryFeed() {
+        const creature = nearestInReach(creatures);
+        if (!creature) return; // nobody in reach: nothing happens
+        creature.energy = Math.min(100, creature.energy + FEED_ENERGY);
+        const pos = creature.group.position;
+        spawnSparkle(pos.x, pos.y + 2.0, pos.z); // just above its energy bar
+      }
+
+      // F — Attack: hurt the nearest predator and send it running.
+      function tryAttack() {
+        swingTimer = SWING_TIME; // swing the arm even on a whiff
+        const predator = nearestInReach(predators);
+        if (!predator) return;
+        // The normal energy checks in the predator loop handle death, so a
+        // strike that empties the bar triggers the usual fade.
+        predator.energy -= ATTACK_DAMAGE;
+        predator.fleeHops = FLEE_HOPS;
+        // Face it away RIGHT NOW rather than waiting for its next hop:
+        // atan2 of (predator - player) points from the player THROUGH the
+        // predator — the exact direction of "directly away from me".
+        predator.heading = Math.atan2(
+          predator.group.position.x - player.position.x,
+          predator.group.position.z - player.position.z
+        );
+        predator.group.rotation.y = predator.heading;
+      }
+
+      // =====================================================================
+      // Scenery — low-poly trees and rocks planted across the terrain
+      // =====================================================================
+      // Materials are shared by ALL trees/rocks (one material each) — the
+      // GPU treats every user of a shared material the same way, and there's
+      // no reason for 30 trees to carry 30 identical copies.
+      const trunkMaterial = new THREE.MeshStandardMaterial({
+        color: 0x6e4a2f, // bark brown
+        flatShading: true,
+      });
+      const canopyMaterial = new THREE.MeshStandardMaterial({
+        color: 0x4a7c3f, // leafy green
+        flatShading: true,
+      });
+      const rockMaterial = new THREE.MeshStandardMaterial({
+        color: 0x8d8d8d, // plain stone gray
+        flatShading: true,
+      });
+
+      // A tree = brown cylinder trunk + green cone on top. The group's
+      // origin is deliberately at the BASE of the trunk (not its center),
+      // which makes planting trivial: set the origin to the ground height
+      // and the whole tree stands on the surface, whatever the slope.
+      function makeTree(size) {
+        const tree = new THREE.Group();
+
+        const trunkHeight = 2.2 * size;
+        const trunk = new THREE.Mesh(
+          // Slightly wider at the bottom (0.26 vs 0.18) so it looks rooted;
+          // 5 radial segments keeps it chunky and low-poly.
+          new THREE.CylinderGeometry(0.18 * size, 0.26 * size, trunkHeight, 5),
+          trunkMaterial
+        );
+        // Cylinders are centered on their origin, so raising the trunk by
+        // half its height puts its bottom exactly at y=0 (the group origin).
+        trunk.position.y = trunkHeight / 2;
+        tree.add(trunk);
+
+        const canopyHeight = 2.6 * size;
+        const canopy = new THREE.Mesh(
+          new THREE.ConeGeometry(1.1 * size, canopyHeight, 6), // 6 sides
+          canopyMaterial
+        );
+        // Sit the cone on the trunk top, sunk 0.3 so no gap shows between
+        // the trunk and the canopy's hollow underside.
+        canopy.position.y = trunkHeight + canopyHeight / 2 - 0.3 * size;
+        tree.add(canopy);
+
+        return tree;
+      }
+
+      // A rock = a low-segment sphere squashed flat. Squashing is done with
+      // mesh SCALE (not geometry) since every rock squashes differently —
+      // random x/z stretch means no two rocks read as the same shape.
+      function makeRock(size) {
+        const rock = new THREE.Mesh(
+          new THREE.SphereGeometry(size, 6, 4), // 6x4 segments: very faceted
+          rockMaterial
+        );
+        rock.scale.set(
+          1 + Math.random() * 0.5, //  random x stretch
+          0.45 + Math.random() * 0.2, // squashed to about half height
+          1 + Math.random() * 0.5 //   random z stretch
+        );
+        return rock;
+      }
+
+      // ---- Plant the trees ----
+      for (let i = 0; i < TREE_COUNT; i++) {
+        let x, z;
+        do {
+          x = (Math.random() - 0.5) * 200;
+          z = (Math.random() - 0.5) * 200;
+          // Same re-roll as the creatures: don't plant a tree on the player.
+        } while (Math.hypot(x - 0, z - 26) < 6);
+
+        const tree = makeTree(0.8 + Math.random() * 0.7); // varied heights
+
+        // Planting: the group origin is the trunk base, so ground height IS
+        // the right y — minus a 0.1 sink so on sloped triangles the whole
+        // trunk rim stays in contact instead of the downhill edge floating.
+        tree.position.set(x, groundHeightAt(x, z) - 0.1, z);
+        tree.rotation.y = Math.random() * Math.PI * 2; // hide the repetition
+        scene.add(tree);
+      }
+
+      // ---- Scatter the rocks ----
+      for (let i = 0; i < ROCK_COUNT; i++) {
+        let x, z;
+        do {
+          x = (Math.random() - 0.5) * 200;
+          z = (Math.random() - 0.5) * 200;
+        } while (Math.hypot(x - 0, z - 26) < 6);
+
+        const size = 0.5 + Math.random() * 0.8;
+        const rock = makeRock(size);
+
+        // A rock's origin is its CENTER, so placing that center slightly
+        // above the ground (a quarter of its size) buries the bottom third
+        // in the terrain — rocks look geologically embedded, not dropped.
+        rock.position.set(x, groundHeightAt(x, z) + size * 0.25, z);
+        rock.rotation.y = Math.random() * Math.PI * 2;
+        scene.add(rock);
+      }
+
+      // =====================================================================
+      // First-person controls
+      // =====================================================================
+
+      // ---- Pointer lock: click the world to capture the mouse ----
+      // While locked, the browser hides the cursor and reports raw mouse
+      // movement deltas (e.movementX/Y) even at the screen edge — exactly
+      // what a first-person camera needs. Press Esc to release (built into
+      // the browser; pages are not allowed to trap your cursor forever).
+      let pointerLocked = false;
+
+      onCanvasClick = () => {
+        renderer.domElement.requestPointerLock();
+      };
+      renderer.domElement.addEventListener("click", onCanvasClick);
+
+      onPointerLockChange = () => {
+        pointerLocked = document.pointerLockElement === renderer.domElement;
+      };
+      document.addEventListener("pointerlockchange", onPointerLockChange);
+
+      // ---- Mouse steering (third person) ----
+      // The mouse no longer aims the camera directly. It drives two angles:
+      //   viewYaw   — which way the CHARACTER faces; the camera orbits
+      //               around to sit behind that facing.
+      //   viewPitch — how high the camera rides on its orbit, clamped
+      //               between nearly level and nearly overhead.
+      let viewYaw = Math.PI; // start facing -z, toward the middle of the world
+      let viewPitch = 0.35; // comfortable over-the-shoulder height
+
+      onMouseMove = (event) => {
+        if (!pointerLocked) return;
+        viewYaw -= event.movementX * MOUSE_SENSITIVITY;
+        viewPitch += event.movementY * MOUSE_SENSITIVITY;
+        viewPitch = Math.max(0.05, Math.min(1.1, viewPitch));
+      };
+      document.addEventListener("mousemove", onMouseMove);
+
+      // ---- WASD state ----
+      // keydown/keyup only fire on the transition, so we record which keys
+      // are currently held and let the animation loop apply movement every
+      // frame. e.code names the PHYSICAL key, so this works on any layout.
+      const keys = { forward: false, back: false, left: false, right: false };
+      const KEY_MAP = {
+        KeyW: "forward",
+        KeyS: "back",
+        KeyA: "left",
+        KeyD: "right",
+      };
+      onKeyDown = (event) => {
+        if (KEY_MAP[event.code]) keys[KEY_MAP[event.code]] = true;
+        // Abilities fire on the key PRESS, once — !event.repeat filters out
+        // the auto-repeat events a held key streams after a moment.
+        if (pointerLocked && !event.repeat) {
+          if (event.code === "KeyE") tryFeed();
+          if (event.code === "KeyF") tryAttack();
+        }
+      };
+      onKeyUp = (event) => {
+        if (KEY_MAP[event.code]) keys[KEY_MAP[event.code]] = false;
+      };
+      document.addEventListener("keydown", onKeyDown);
+      document.addEventListener("keyup", onKeyUp);
+
+      // ---------------- Handle browser window resizing ----------------
+      onWindowResize = () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+      };
+      window.addEventListener("resize", onWindowResize);
+
+      // ---------------- Animation loop ----------------
+      let previousTime = performance.now();
+
+      const animate = () => {
+        // Delta time in seconds since the last frame. Scaling movement by
+        // this makes walking speed identical on 30Hz and 144Hz screens.
+        // Capped at 0.1s so a background tab doesn't teleport you on return.
+        const now = performance.now();
+        const dt = Math.min((now - previousTime) / 1000, 0.1);
+        previousTime = now;
+
+        // ---- Player movement (third person) ----
+        if (pointerLocked) {
+          // The character always faces the mouse yaw, and W walks the way
+          // it faces. sin/cos turn the yaw angle into a world direction —
+          // the same heading convention the creatures use (0 faces +z).
+          player.rotation.y = viewYaw;
+          const forwardX = Math.sin(viewYaw);
+          const forwardZ = Math.cos(viewYaw);
+          // "Right" is the facing turned 90°: swap components, negate one.
+          const rightX = -forwardZ;
+          const rightZ = forwardX;
+
+          // Combine whichever keys are held into one direction...
+          let stepX = 0;
+          let stepZ = 0;
+          if (keys.forward) {
+            stepX += forwardX;
+            stepZ += forwardZ;
+          }
+          if (keys.back) {
+            stepX -= forwardX;
+            stepZ -= forwardZ;
+          }
+          if (keys.right) {
+            stepX += rightX;
+            stepZ += rightZ;
+          }
+          if (keys.left) {
+            stepX -= rightX;
+            stepZ -= rightZ;
+          }
+
+          const stepLength = Math.hypot(stepX, stepZ);
+          if (stepLength > 0) {
+            // ...normalize so diagonals aren't √2 faster, then scale by
+            // speed and frame time.
+            const scale = (PLAYER_WALK_SPEED * dt) / stepLength;
+            player.position.x += stepX * scale;
+            player.position.z += stepZ * scale;
+
+            // Same world-edge clamp the animals obey (terrain spans ±120).
+            player.position.x = Math.max(-110, Math.min(110, player.position.x));
+            player.position.z = Math.max(-110, Math.min(110, player.position.z));
+          }
+        }
+
+        // Glue the character to the terrain every frame (even standing
+        // still). The figure's origin is its feet, so no offset is needed.
+        player.position.y = groundHeightAt(player.position.x, player.position.z);
+
+        // ---- Attack arm swing ----
+        // swingTimer runs SWING_TIME -> 0. Mapping its progress through
+        // sin(progress * π) raises the arm and brings it back in one smooth
+        // out-and-return motion. NEGATIVE x-rotation swings the arm forward
+        // (toward the character's +z facing) — positive would swing back.
+        if (swingTimer > 0) {
+          swingTimer = Math.max(0, swingTimer - dt);
+          const progress = 1 - swingTimer / SWING_TIME; // 0 -> 1 over the swing
+          rightArm.rotation.x = -Math.sin(progress * Math.PI) * 2.2;
+        }
+
+        // ---- Sparkle bursts: drift upward, fade out, vanish ----
+        for (let i = sparkles.length - 1; i >= 0; i--) {
+          const s = sparkles[i];
+          s.timer -= dt;
+          s.group.position.y += 1.2 * dt; // float upward
+          s.material.opacity = Math.max(s.timer / SPARKLE_TIME, 0);
+          if (s.timer <= 0) {
+            scene.remove(s.group);
+            sparkles.splice(i, 1);
+          }
+        }
+
+        // ---- Food spawning ----
+        // An accumulator clock: pile up frame times and spawn every time
+        // the pile crosses the interval. Subtracting the interval (instead
+        // of resetting to zero) keeps the leftover fraction, so the average
+        // spawn rate stays exact no matter how uneven the frames are.
+        foodTimer += dt;
+        while (foodTimer >= FOOD_SPAWN_INTERVAL) {
+          foodTimer -= FOOD_SPAWN_INTERVAL;
+          spawnFood();
+        }
+
+        // ---- Creature update: energy, hops, eating, death ----
+        // Movement is still "Euler integration", the simplest physics step:
+        //
+        //   acceleration changes velocity:   v = v + a * dt
+        //   velocity changes position:       p = p + v * dt
+        //
+        // Gravity subtracts from velocity.y each frame — shrinking the climb
+        // on the way up, speeding the fall past the peak — while horizontal
+        // velocity never changes mid-hop. That combination is what traces a
+        // parabolic arc.
+        //
+        // The loop runs BACKWARD by index so a creature that finishes dying
+        // can be spliced out mid-loop without skipping its neighbor.
+        for (let i = creatures.length - 1; i >= 0; i--) {
+          const c = creatures[i];
+          const body = c.group;
+
+          // ---- Dying: fade toward invisible, then leave the world ----
+          if (c.dying) {
+            if (updateDying(c, dt)) creatures.splice(i, 1);
+            continue; // the dying don't hop, drain, or eat
+          }
+
+          // ---- Energy drain ----
+          // A constant trickle just for being alive, plus a surcharge while
+          // airborne: moving costs more than resting. (Drain rates are in
+          // energy-per-SECOND, so multiplying by dt gives this frame's cut.)
+          c.energy -=
+            (ENERGY_IDLE_DRAIN + (c.airborne ? ENERGY_MOVE_DRAIN : 0)) * dt;
+
+          // ---- Death begins (see the startDying helper) ----
+          if (c.energy <= 0) {
+            startDying(c);
+            continue;
+          }
+
+          const hungry = c.energy < HUNGRY_THRESHOLD;
+
+          // ---- Critical warning: flash on and off ----
+          // Integer-dividing the clock into 125ms slots and checking
+          // odd/even gives a steady 4-blinks-per-second strobe.
+          if (c.energy < CRITICAL_THRESHOLD) {
+            const blinkOn = Math.floor(now / 125) % 2 === 0;
+            body.visible = blinkOn;
+            c.bar.visible = blinkOn;
+          } else {
+            body.visible = true; // recovered (or never critical): fully shown
+            c.bar.visible = true;
+          }
+
+          if (!c.airborne) {
+            // ---- Standing: count down the rest, then launch a hop ----
+            c.restTimer -= dt;
+            if (c.restTimer <= 0) {
+              if (hungry && foods.length > 0) {
+                // ---- Hungry: aim the hop at the nearest food ----
+                // Compare SQUARED distances — the nearest food by squared
+                // distance is also nearest by real distance, and skipping
+                // sqrt makes the scan over every food nearly free.
+                let nearest = null;
+                let nearestDistSq = Infinity;
+                for (const food of foods) {
+                  const dx = food.position.x - body.position.x;
+                  const dz = food.position.z - body.position.z;
+                  const distSq = dx * dx + dz * dz;
+                  if (distSq < nearestDistSq) {
+                    nearestDistSq = distSq;
+                    nearest = food;
+                  }
+                }
+                // atan2(dx, dz) converts "which way is the food" into our
+                // heading convention (0 = facing +z, matching rotation.y).
+                c.heading = Math.atan2(
+                  nearest.position.x - body.position.x,
+                  nearest.position.z - body.position.z
+                );
+              } else {
+                // ---- Content: herd with the neighbors ----
+                // Two classic flocking urges, summed over every other
+                // living creature within HERD_RADIUS:
+                //   cohesion   — a gentle pull toward the neighbors'
+                //                average position; this is what forms and
+                //                holds the clumps.
+                //   separation — a hard push away from anyone inside
+                //                PERSONAL_SPACE, so a clump never collapses
+                //                into a pile of overlapping bodies.
+                let sumX = 0;
+                let sumZ = 0;
+                let neighborCount = 0;
+                let pushX = 0;
+                let pushZ = 0;
+                for (const other of creatures) {
+                  if (other === c || other.dying) continue;
+                  const dx = other.group.position.x - body.position.x;
+                  const dz = other.group.position.z - body.position.z;
+                  const distSq = dx * dx + dz * dz;
+                  if (distSq > HERD_RADIUS * HERD_RADIUS) continue; // stranger
+
+                  sumX += other.group.position.x;
+                  sumZ += other.group.position.z;
+                  neighborCount++;
+
+                  if (
+                    distSq < PERSONAL_SPACE * PERSONAL_SPACE &&
+                    distSq > 1e-4 // don't divide by zero if perfectly stacked
+                  ) {
+                    // Push straight away from this neighbor. Dividing the
+                    // offset by distance² does two jobs at once: flips it
+                    // to point away (with the minus sign) at unit-ish
+                    // scale, AND weights it by closeness — a neighbor at
+                    // half the distance pushes four times harder.
+                    pushX -= dx / distSq;
+                    pushZ -= dz / distSq;
+                  }
+                }
+
+                if (neighborCount > 0) {
+                  // The cohesion pull: from me toward the average position.
+                  const towardX = sumX / neighborCount - body.position.x;
+                  const towardZ = sumZ / neighborCount - body.position.z;
+
+                  // Blend both urges into one desired direction.
+                  const dirX =
+                    towardX * COHESION_WEIGHT + pushX * SEPARATION_WEIGHT;
+                  const dirZ =
+                    towardZ * COHESION_WEIGHT + pushZ * SEPARATION_WEIGHT;
+
+                  // GENTLE steering: turn partway toward the desired
+                  // heading instead of snapping to it. The atan2(sin, cos)
+                  // trick wraps the angle difference into -π..π, so a
+                  // creature facing 350° that wants 10° turns 20° right —
+                  // never 340° the long way around.
+                  const desired = Math.atan2(dirX, dirZ);
+                  const diff = Math.atan2(
+                    Math.sin(desired - c.heading),
+                    Math.cos(desired - c.heading)
+                  );
+                  c.heading += diff * HERD_TURN;
+
+                  // A pinch of wander on top keeps herds ambling and
+                  // organic rather than marching in lockstep.
+                  c.heading += (Math.random() - 0.5) * 0.5;
+                } else {
+                  // Nobody in sight: wander freely (large random turns),
+                  // which sooner or later blunders into a herd to join.
+                  c.heading += (Math.random() - 0.5) * 1.6;
+                }
+              }
+              // Too close to the world's edge? Aim back at the center.
+              if (
+                Math.abs(body.position.x) > 100 ||
+                Math.abs(body.position.z) > 100
+              ) {
+                c.heading = Math.atan2(-body.position.x, -body.position.z);
+              }
+              body.rotation.y = c.heading; // face where we're about to hop
+
+              // THE LAUNCH — the whole hop is decided in this one line.
+              // Up gets HOP_UP_SPEED; forward gets HOP_FORWARD_SPEED, split
+              // into world x/z components by the heading angle (sin/cos is
+              // the same math that makes rotation.y face that way). After
+              // this, gravity does all the steering.
+              c.velocity.set(
+                Math.sin(c.heading) * HOP_FORWARD_SPEED,
+                HOP_UP_SPEED,
+                Math.cos(c.heading) * HOP_FORWARD_SPEED
+              );
+              c.airborne = true;
+            }
+          } else {
+            // ---- Mid-hop: integrate velocity and position ----
+            c.velocity.y -= GRAVITY * dt; // gravity bends velocity downward
+            body.position.x += c.velocity.x * dt;
+            body.position.y += c.velocity.y * dt;
+            body.position.z += c.velocity.z * dt;
+
+            // ---- Eating: did this hop carry us onto a food? ----
+            // Runs before the landing check so the touchdown frame itself
+            // still counts as touching. Backward loop again: eating splices
+            // the foods array.
+            for (let f = foods.length - 1; f >= 0; f--) {
+              const dx = foods[f].position.x - body.position.x;
+              const dz = foods[f].position.z - body.position.z;
+              if (dx * dx + dz * dz < EAT_DISTANCE * EAT_DISTANCE) {
+                scene.remove(foods[f]);
+                foods.splice(f, 1);
+                // +30 energy, but never above full.
+                c.energy = Math.min(100, c.energy + FOOD_ENERGY);
+                break; // one food per bite
+              }
+            }
+
+            // Landing check. Only land while FALLING (velocity.y <= 0):
+            // hopping uphill, the ground ahead can be above us while we're
+            // still rising, and that shouldn't count as touching down.
+            const groundY =
+              groundHeightAt(body.position.x, body.position.z) + FOOT_OFFSET;
+            if (c.velocity.y <= 0 && body.position.y <= groundY) {
+              body.position.y = groundY; // snap the feet onto the surface
+              c.velocity.set(0, 0, 0); // the ground absorbs all momentum
+              c.airborne = false;
+              // Hungry creatures barely pause between hops — visible urgency
+              // (and their only hope of out-hopping the drain).
+              c.restTimer = hungry
+                ? 0.2 + Math.random() * 0.4
+                : REST_TIME_MIN +
+                  Math.random() * (REST_TIME_MAX - REST_TIME_MIN);
+            }
+          }
+
+          // ---- Energy bar: follow the creature, face the camera ----
+          // The bar hovers above the body and copies the camera's rotation
+          // every frame ("billboarding") so it's always read head-on.
+          c.bar.position.set(
+            body.position.x,
+            body.position.y + 1.5,
+            body.position.z
+          );
+          c.bar.quaternion.copy(camera.quaternion);
+          // The fill's origin is its left edge, so scale.x IS the meter.
+          // (Tiny floor because a scale of exactly 0 breaks matrix math.)
+          c.fill.scale.x = Math.max(c.energy / 100, 0.001);
+          // Color slides along the hue wheel: 0.33 (green) down to 0 (red).
+          c.fill.material.color.setHSL(0.33 * (c.energy / 100), 0.85, 0.5);
+        }
+
+        // ---- Predator update: same physics, different instincts ----
+        // Predators reuse the creatures' whole lifecycle — drain, critical
+        // flash, death fade, parabolic hops — with two differences: the
+        // drain is slower, and instead of herding or seeking food, every
+        // hop is aimed at the nearest living creature.
+        for (let i = predators.length - 1; i >= 0; i--) {
+          const p = predators[i];
+          const body = p.group;
+
+          if (p.dying) {
+            if (updateDying(p, dt)) predators.splice(i, 1);
+            continue;
+          }
+
+          p.energy -=
+            (PREDATOR_IDLE_DRAIN + (p.airborne ? PREDATOR_MOVE_DRAIN : 0)) * dt;
+
+          if (p.energy <= 0) {
+            startDying(p);
+            continue;
+          }
+
+          // Critical flash — same 4-per-second strobe as the creatures.
+          if (p.energy < CRITICAL_THRESHOLD) {
+            const blinkOn = Math.floor(now / 125) % 2 === 0;
+            body.visible = blinkOn;
+            p.bar.visible = blinkOn;
+          } else {
+            body.visible = true;
+            p.bar.visible = true;
+          }
+
+          if (!p.airborne) {
+            p.restTimer -= dt;
+            if (p.restTimer <= 0) {
+              if (p.fleeHops > 0) {
+                // ---- Scared: flee the player, ignore all prey ----
+                // Recomputed every hop (not frozen at the moment of the
+                // hit), so if the player chases, the predator keeps
+                // running directly away from wherever they are NOW.
+                p.fleeHops--; // one panic hop spent
+                p.heading = Math.atan2(
+                  body.position.x - player.position.x,
+                  body.position.z - player.position.z
+                );
+              } else {
+                // ---- Hunt: lock onto the nearest living creature ----
+                // Same squared-distance scan the creatures use for food.
+                let nearest = null;
+                let nearestDistSq = Infinity;
+                for (const prey of creatures) {
+                  if (prey.dying) continue; // no chasing ghosts
+                  const dx = prey.group.position.x - body.position.x;
+                  const dz = prey.group.position.z - body.position.z;
+                  const distSq = dx * dx + dz * dz;
+                  if (distSq < nearestDistSq) {
+                    nearestDistSq = distSq;
+                    nearest = prey;
+                  }
+                }
+                if (nearest) {
+                  p.heading = Math.atan2(
+                    nearest.group.position.x - body.position.x,
+                    nearest.group.position.z - body.position.z
+                  );
+                } else {
+                  // No prey left in the world: prowl at random.
+                  p.heading += (Math.random() - 0.5) * 1.6;
+                }
+              }
+              // Same edge rule as everyone else: turn back toward center.
+              if (
+                Math.abs(body.position.x) > 100 ||
+                Math.abs(body.position.z) > 100
+              ) {
+                p.heading = Math.atan2(-body.position.x, -body.position.z);
+              }
+              body.rotation.y = p.heading;
+
+              p.velocity.set(
+                Math.sin(p.heading) * HOP_FORWARD_SPEED,
+                HOP_UP_SPEED,
+                Math.cos(p.heading) * HOP_FORWARD_SPEED
+              );
+              p.airborne = true;
+            }
+          } else {
+            // Mid-hop: identical Euler integration to the creatures.
+            p.velocity.y -= GRAVITY * dt;
+            body.position.x += p.velocity.x * dt;
+            body.position.y += p.velocity.y * dt;
+            body.position.z += p.velocity.z * dt;
+
+            const groundY =
+              groundHeightAt(body.position.x, body.position.z) +
+              PREDATOR_FOOT_OFFSET;
+            if (p.velocity.y <= 0 && body.position.y <= groundY) {
+              body.position.y = groundY;
+              p.velocity.set(0, 0, 0);
+              p.airborne = false;
+              p.restTimer =
+                PREDATOR_REST_MIN +
+                Math.random() * (PREDATOR_REST_MAX - PREDATOR_REST_MIN);
+            }
+          }
+
+          // Bar: follow and billboard, exactly like the creatures' bars.
+          // Length shows energy; the violet color was fixed at creation,
+          // so there's no per-frame recolor.
+          p.bar.position.set(
+            body.position.x,
+            body.position.y + 1.2,
+            body.position.z
+          );
+          p.bar.quaternion.copy(camera.quaternion);
+          p.fill.scale.x = Math.max(p.energy / 100, 0.001);
+        }
+
+        // ---- Dashboard ----
+        // Written straight into the DOM each frame. Going through React
+        // state instead would re-render the component 60 times a second
+        // for three numbers — textContent is the right tool here.
+        if (statsRef.current) {
+          statsRef.current.textContent =
+            `creatures ${creatures.length} · ` +
+            `predators ${predators.length} · ` +
+            `food ${foods.length}`;
+        }
+
+        // ---- Third-person follow camera ----
+        // The camera sits on an orbit around the player: viewPitch splits
+        // CAMERA_DISTANCE into "how far back" (cos) and "how far up" (sin),
+        // and viewYaw decides which compass direction "back" is —
+        // subtracting the facing direction puts the camera behind the
+        // character's shoulders.
+        const cameraBack = Math.cos(viewPitch) * CAMERA_DISTANCE;
+        const cameraUp = 1.5 + Math.sin(viewPitch) * CAMERA_DISTANCE;
+        camera.position.x = player.position.x - Math.sin(viewYaw) * cameraBack;
+        camera.position.z = player.position.z - Math.cos(viewYaw) * cameraBack;
+        camera.position.y = player.position.y + cameraUp;
+
+        // Don't let a hill behind the player swallow the camera: if the
+        // orbit point is underground, lift it just above the surface.
+        const cameraGround = groundHeightAt(
+          camera.position.x,
+          camera.position.z
+        );
+        camera.position.y = Math.max(camera.position.y, cameraGround + 0.6);
+
+        // Aim at the character's chest (not the feet) so the framing feels
+        // natural and the horizon sits high in the shot.
+        camera.lookAt(
+          player.position.x,
+          player.position.y + 1.4,
+          player.position.z
+        );
+
+        renderer.render(scene, camera);
+        animationFrameId = requestAnimationFrame(animate);
+      };
+      animate();
+    };
+
+    document.body.appendChild(script);
+
+    // Cleanup on unmount: stop animating, remove every listener, tear down
+    // the canvas so we don't leak WebGL contexts.
+    return () => {
+      if (animationFrameId !== null) cancelAnimationFrame(animationFrameId);
+      if (onWindowResize) window.removeEventListener("resize", onWindowResize);
+      if (onPointerLockChange)
+        document.removeEventListener("pointerlockchange", onPointerLockChange);
+      if (onMouseMove) document.removeEventListener("mousemove", onMouseMove);
+      if (onKeyDown) document.removeEventListener("keydown", onKeyDown);
+      if (onKeyUp) document.removeEventListener("keyup", onKeyUp);
+      if (renderer) {
+        if (onCanvasClick)
+          renderer.domElement.removeEventListener("click", onCanvasClick);
+        renderer.dispose();
+        renderer.domElement.remove();
+      }
+      script.remove();
+    };
+  }, []);
+
+  return (
+    <>
+      {/* Full-screen <div> that Three.js fills with its canvas. */}
+      <div
+        ref={mountRef}
+        style={{
+          width: "100vw",
+          height: "100vh",
+          margin: 0,
+          overflow: "hidden",
+        }}
+      />
+
+      {/* Crosshair: two thin white bars crossed at the exact screen center.
+          position:fixed pins it to the viewport; pointerEvents:none lets
+          clicks pass through it to the canvas (for pointer lock). */}
+      <div
+        style={{
+          position: "fixed",
+          top: "50%",
+          left: "50%",
+          width: 14,
+          height: 14,
+          transform: "translate(-50%, -50%)",
+          pointerEvents: "none",
+        }}
+      >
+        {/* vertical bar */}
+        <div
+          style={{
+            position: "absolute",
+            left: "50%",
+            top: 0,
+            width: 2,
+            height: "100%",
+            background: "rgba(255, 255, 255, 0.9)",
+            transform: "translateX(-50%)",
+          }}
+        />
+        {/* horizontal bar */}
+        <div
+          style={{
+            position: "absolute",
+            top: "50%",
+            left: 0,
+            width: "100%",
+            height: 2,
+            background: "rgba(255, 255, 255, 0.9)",
+            transform: "translateY(-50%)",
+          }}
+        />
+      </div>
+
+      {/* Dashboard: live population counts in the top-left corner. The
+          render loop fills it in via statsRef (textContent), so it updates
+          every frame without any React re-renders. */}
+      <div
+        ref={statsRef}
+        style={{
+          position: "fixed",
+          top: 16,
+          left: 16,
+          pointerEvents: "none",
+          color: "rgba(255, 255, 255, 0.9)",
+          background: "rgba(0, 0, 0, 0.35)",
+          padding: "6px 14px",
+          borderRadius: 8,
+          fontFamily: "system-ui, sans-serif",
+          fontSize: 13,
+        }}
+      />
+
+      {/* Controls hint, tucked into the bottom-left corner. */}
+      <div
+        style={{
+          position: "fixed",
+          bottom: 16,
+          left: 16,
+          pointerEvents: "none",
+          color: "rgba(255, 255, 255, 0.85)",
+          background: "rgba(0, 0, 0, 0.35)",
+          padding: "6px 14px",
+          borderRadius: 8,
+          fontFamily: "system-ui, sans-serif",
+          fontSize: 13,
+        }}
+      >
+        click to play · WASD walk · E feed a creature · F scare a predator ·
+        Esc frees the mouse
+      </div>
+    </>
+  );
+}
