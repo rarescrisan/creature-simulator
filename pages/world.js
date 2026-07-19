@@ -43,9 +43,11 @@
 //      and the pull of the herd brings it back once it has eaten.
 //  12. Reproduction happens through EATING: a creature that eats food has
 //      a 10% chance to duplicate; a predator that eats a creature has a
-//      30% chance. Both chances are 0% while the species is at its cap
-//      (50 creatures, 6 predators). Each refresh starts the world with a
-//      random 40-50 creatures and 4-5 predators.
+//      30% chance. Chances DOUBLE while a species is struggling (under 20
+//      creatures / 3 predators) and are 0% at its cap (50 / 6). Hard
+//      floors guarantee neither species dies out: below 10 creatures or
+//      2 predators, newcomers wander in from the wilds. Each refresh
+//      starts the world with a random 40-50 creatures and 4-5 predators.
 //  13. Predators: makePredator hunters roam the hills. They drain energy
 //      a bit slower than creatures, every hop homes in on the nearest
 //      living creature, and a pounce that lands on prey EATS it — the
@@ -100,6 +102,17 @@ const ROCK_COUNT = 15;
 const CREATURE_EAT_DUPLICATE_CHANCE = 0.1; //  10% per food a creature eats
 const PREDATOR_EAT_DUPLICATE_CHANCE = 0.3; // 30% per creature a predator eats
 
+// Population safety rails, so the simulation can never fizzle out:
+//   MIN         — a hard floor. If deaths drag a species below this,
+//                 newcomers immediately wander in from the wilds.
+//   BOOST_BELOW — a soft floor. While the population is under it, the
+//                 duplication chance above is DOUBLED, so a struggling
+//                 species recovers faster from every meal.
+const CREATURE_MIN = 10;
+const CREATURE_BOOST_BELOW = 20;
+const PREDATOR_MIN = 2;
+const PREDATOR_BOOST_BELOW = 3;
+
 // Terrain dimensions — used both to build the mesh and to look up heights.
 const TERRAIN_SIZE = 240; //    world units on each side
 const TERRAIN_SEGMENTS = 64; // grid squares along each side
@@ -144,7 +157,7 @@ const FOOD_ENERGY = 30; //         energy in a regular WHITE food (cap still 100
 // number retunes all three: red is 50% less, green is 50% more.
 const FOOD_ENERGY_RED = FOOD_ENERGY * 0.5; //   15 — poor pickings
 const FOOD_ENERGY_GREEN = FOOD_ENERGY * 1.5; // 45 — a lucky find
-const FOOD_SPAWN_INTERVAL = 2.5; // seconds between new food spawns
+const FOOD_SPAWN_INTERVAL = 1.5; // seconds between new food spawns
 const FOOD_MAX = 50; //            food on the ground never exceeds this
 const EAT_DISTANCE = 1.2; //       how close counts as "touching" a food
 const DEATH_FADE_TIME = 1.5; //    seconds to fade out after energy hits 0
@@ -1412,12 +1425,16 @@ export default function WorldPage() {
                 foods.splice(f, 1);
 
                 // A meal is also when reproduction can happen: 10% per
-                // food eaten, but only while the population is under its
-                // cap — at the cap the chance is 0%. The newborn lands
-                // beside its parent, so herds grow as herds.
+                // food eaten — DOUBLED while the herd is struggling
+                // (below CREATURE_BOOST_BELOW), and 0% at the cap. The
+                // newborn lands beside its parent, so herds grow as herds.
+                const duplicateChance =
+                  creatures.length < CREATURE_BOOST_BELOW
+                    ? CREATURE_EAT_DUPLICATE_CHANCE * 2
+                    : CREATURE_EAT_DUPLICATE_CHANCE;
                 if (
                   creatures.length < CREATURE_MAX &&
-                  Math.random() < CREATURE_EAT_DUPLICATE_CHANCE
+                  Math.random() < duplicateChance
                 ) {
                   spawnCreature(
                     body.position.x + (Math.random() - 0.5) * 3,
@@ -1569,10 +1586,15 @@ export default function WorldPage() {
                 p.energy = Math.min(100, p.energy + PREY_ENERGY);
 
                 // A successful hunt can afford a copy: 30% per creature
-                // eaten, but 0% while the pack is at its cap.
+                // eaten — doubled while the pack is nearly gone (below
+                // PREDATOR_BOOST_BELOW), 0% at the cap.
+                const duplicateChance =
+                  predators.length < PREDATOR_BOOST_BELOW
+                    ? PREDATOR_EAT_DUPLICATE_CHANCE * 2
+                    : PREDATOR_EAT_DUPLICATE_CHANCE;
                 if (
                   predators.length < PREDATOR_MAX &&
-                  Math.random() < PREDATOR_EAT_DUPLICATE_CHANCE
+                  Math.random() < duplicateChance
                 ) {
                   spawnPredator(
                     body.position.x + (Math.random() - 0.5) * 4,
@@ -1606,6 +1628,31 @@ export default function WorldPage() {
           );
           p.bar.quaternion.copy(camera.quaternion);
           p.fill.scale.x = Math.max(p.energy / 100, 0.001);
+        }
+
+        // ---- Population floors ----
+        // The hard MIN rails: if deaths dragged a species below its
+        // minimum this frame, newcomers wander in from the wilds — spawned
+        // at random spots (NOT beside survivors, so a lone remnant herd
+        // doesn't get artificially reinforced in place). Runs after both
+        // update loops so it sees the frame's final counts.
+        while (creatures.length < CREATURE_MIN) {
+          spawnCreature(
+            (Math.random() - 0.5) * 180,
+            (Math.random() - 0.5) * 180
+          );
+        }
+        while (predators.length < PREDATOR_MIN) {
+          // Newcomer hunters keep the usual courtesy of not materializing
+          // right on top of the player.
+          let px, pz;
+          do {
+            px = (Math.random() - 0.5) * 160;
+            pz = (Math.random() - 0.5) * 160;
+          } while (
+            Math.hypot(px - player.position.x, pz - player.position.z) < 20
+          );
+          spawnPredator(px, pz);
         }
 
         // ---- Dashboard ----
