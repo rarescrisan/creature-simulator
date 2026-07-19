@@ -41,14 +41,17 @@
 //      personal space (separation) — so herds clump but never pile up.
 //      Hunger overrides herding: a hungry creature breaks away for food,
 //      and the pull of the herd brings it back once it has eaten.
-//  12. Reproduction: while a species is below its population cap (50
-//      creatures, 6 predators), every living member has a small chance
-//      each second to duplicate, the newborn appearing beside its parent.
-//  13. Predators: two makePredator hunters roam the hills. They drain
-//      energy a bit slower than creatures, and every hop homes in on the
-//      nearest living creature. Their energy bars are violet (creatures'
-//      are green-to-red), and a dashboard in the corner counts the
-//      populations.
+//  12. Reproduction happens through EATING: a creature that eats food has
+//      a 10% chance to duplicate; a predator that eats a creature has a
+//      30% chance. Both chances are 0% while the species is at its cap
+//      (50 creatures, 6 predators). Each refresh starts the world with a
+//      random 40-50 creatures and 4-5 predators.
+//  13. Predators: makePredator hunters roam the hills. They drain energy
+//      a bit slower than creatures, every hop homes in on the nearest
+//      living creature, and a pounce that lands on prey EATS it — the
+//      creature dies and the predator refuels. Their energy bars are
+//      violet (creatures' are green-to-red), and a dashboard in the
+//      corner counts the populations.
 
 import Link from "next/link";
 import { useEffect, useRef } from "react";
@@ -81,21 +84,21 @@ const FOOD_SETTLE_SPEED = 1.2; // impacts slower than this stop bouncing
 const FLEE_HOPS = 5; //      panic hops a struck predator makes before hunting again
 const SWING_TIME = 0.35; //  seconds the attack arm-swing lasts
 const SPARKLE_TIME = 0.8; // seconds the feed sparkle lives
-const CREATURE_COUNT = 40; // how many creatures the world STARTS with
-const CREATURE_MAX = 50; //  reproduction stops at this population
+// The starting population is re-rolled on every page refresh: 40 to 50
+// creatures (floor of a random 0..10, added to 40).
+const CREATURE_COUNT = 40 + Math.floor(Math.random() * 11);
+const CREATURE_MAX = 50; // reproduction stops at this population
 const TREE_COUNT = 30;
 const ROCK_COUNT = 15;
 
 // ---------------------------------------------------------------------------
-// Reproduction
+// Reproduction — tied to eating
 // ---------------------------------------------------------------------------
-// While a species is below its cap, every living member rolls this chance
-// PER SECOND to duplicate (the animate loop multiplies by dt, so the odds
-// are frame-rate independent — same trick as the drain rates, applied to
-// probability). Note the effective birth rate scales with population:
-// 40 creatures rolling 0.008/sec ≈ one birth every ~3 seconds.
-const CREATURE_DUPLICATE_CHANCE = 0.008;
-const PREDATOR_DUPLICATE_CHANCE = 0.01;
+// Duplication isn't an ambient timer; it happens at the moment of a meal,
+// when an animal can "afford" a copy. Every roll checks the population cap
+// first — at the cap, the chance is effectively 0%.
+const CREATURE_EAT_DUPLICATE_CHANCE = 0.1; //  10% per food a creature eats
+const PREDATOR_EAT_DUPLICATE_CHANCE = 0.3; // 30% per creature a predator eats
 
 // Terrain dimensions — used both to build the mesh and to look up heights.
 const TERRAIN_SIZE = 240; //    world units on each side
@@ -166,8 +169,9 @@ const HERD_TURN = 0.65;
 // ---------------------------------------------------------------------------
 // Predator tuning
 // ---------------------------------------------------------------------------
-const PREDATOR_COUNT = 2; // how many predators the world STARTS with
-const PREDATOR_MAX = 6; //  reproduction stops at this population
+// Starting predators are re-rolled each refresh too: 4 or 5.
+const PREDATOR_COUNT = 4 + Math.floor(Math.random() * 2);
+const PREDATOR_MAX = 6; // reproduction stops at this population
 // Predators burn energy a bit slower than creatures (0.8 idle / 3.0 moving).
 const PREDATOR_IDLE_DRAIN = 0.5;
 const PREDATOR_MOVE_DRAIN = 2.0;
@@ -181,6 +185,10 @@ const PREDATOR_FOOT_OFFSET = 1.26;
 // Violet fill for predator energy bars — tells hunter from hunted at a
 // glance (creature bars sweep green -> red with their energy level).
 const PREDATOR_BAR_COLOR = 0xcc44dd;
+// The kill: a mid-pounce predator that comes this close to a living
+// creature eats it — the prey dies on the spot, the predator refuels.
+const CATCH_DISTANCE = 1.3;
+const PREY_ENERGY = 40; // energy a predator gains per creature eaten
 
 export default function WorldPage() {
   // Stable handle to the <div> below, so we can attach the WebGL <canvas>.
@@ -1239,24 +1247,6 @@ export default function WorldPage() {
             continue;
           }
 
-          // ---- Reproduction ----
-          // While the species is under its cap, every living creature
-          // rolls a small chance each frame (per-second odds × dt, so
-          // frame rate doesn't change the birth rate). A newborn appears
-          // right beside its parent — which quietly grows the herd, since
-          // it inherits the neighborhood and the flocking pulls it in.
-          // The backward loop never revisits appended entries this frame,
-          // so a newborn can't itself reproduce until the next frame.
-          if (
-            creatures.length < CREATURE_MAX &&
-            Math.random() < CREATURE_DUPLICATE_CHANCE * dt
-          ) {
-            spawnCreature(
-              body.position.x + (Math.random() - 0.5) * 3,
-              body.position.z + (Math.random() - 0.5) * 3
-            );
-          }
-
           const hungry = c.energy < HUNGRY_THRESHOLD;
 
           // ---- Critical warning: flash on and off ----
@@ -1420,6 +1410,20 @@ export default function WorldPage() {
                   c.energy + foods[f].userData.energy
                 );
                 foods.splice(f, 1);
+
+                // A meal is also when reproduction can happen: 10% per
+                // food eaten, but only while the population is under its
+                // cap — at the cap the chance is 0%. The newborn lands
+                // beside its parent, so herds grow as herds.
+                if (
+                  creatures.length < CREATURE_MAX &&
+                  Math.random() < CREATURE_EAT_DUPLICATE_CHANCE
+                ) {
+                  spawnCreature(
+                    body.position.x + (Math.random() - 0.5) * 3,
+                    body.position.z + (Math.random() - 0.5) * 3
+                  );
+                }
                 break; // one food per bite
               }
             }
@@ -1478,17 +1482,6 @@ export default function WorldPage() {
           if (p.energy <= 0) {
             startDying(p);
             continue;
-          }
-
-          // ---- Reproduction: same per-second dice as the creatures ----
-          if (
-            predators.length < PREDATOR_MAX &&
-            Math.random() < PREDATOR_DUPLICATE_CHANCE * dt
-          ) {
-            spawnPredator(
-              body.position.x + (Math.random() - 0.5) * 4,
-              body.position.z + (Math.random() - 0.5) * 4
-            );
           }
 
           // Critical flash — same 4-per-second strobe as the creatures.
@@ -1561,6 +1554,34 @@ export default function WorldPage() {
             body.position.x += p.velocity.x * dt;
             body.position.y += p.velocity.y * dt;
             body.position.z += p.velocity.z * dt;
+
+            // ---- The catch: did this pounce land on prey? ----
+            // Mirrors how creatures eat food mid-hop. A living creature
+            // inside CATCH_DISTANCE is eaten: it dies on the spot (the
+            // usual fade — its own loop handles the rest) and the
+            // predator refuels.
+            for (const prey of creatures) {
+              if (prey.dying) continue;
+              const dx = prey.group.position.x - body.position.x;
+              const dz = prey.group.position.z - body.position.z;
+              if (dx * dx + dz * dz < CATCH_DISTANCE * CATCH_DISTANCE) {
+                startDying(prey);
+                p.energy = Math.min(100, p.energy + PREY_ENERGY);
+
+                // A successful hunt can afford a copy: 30% per creature
+                // eaten, but 0% while the pack is at its cap.
+                if (
+                  predators.length < PREDATOR_MAX &&
+                  Math.random() < PREDATOR_EAT_DUPLICATE_CHANCE
+                ) {
+                  spawnPredator(
+                    body.position.x + (Math.random() - 0.5) * 4,
+                    body.position.z + (Math.random() - 0.5) * 4
+                  );
+                }
+                break; // one prey per pounce
+              }
+            }
 
             const groundY =
               groundHeightAt(body.position.x, body.position.z) +
