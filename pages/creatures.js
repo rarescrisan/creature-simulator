@@ -9,7 +9,7 @@
 // tweaks made there show up in both places.
 
 import { useEffect, useRef } from "react";
-import { makeCreature, makePredator } from "../lib/creatures";
+import { makeCreature, makeGrazer, makePredator } from "../lib/creatures";
 
 // The CDN build of Three.js. r128 is the classic UMD build that attaches a
 // global `window.THREE` when loaded via a <script> tag. (Newer Three.js
@@ -51,9 +51,10 @@ export default function CreaturesPage() {
         1000
       );
       // Camera slightly above center and pulled back far enough to frame
-      // both creatures as the turntable swings them around.
-      camera.position.set(0, 0.7, 4.8);
-      camera.lookAt(0, -0.2, 0);
+      // all three creatures — including the grazer's head — as the
+      // turntable swings them around.
+      camera.position.set(0, 0.9, 6.2);
+      camera.lookAt(0, 0.1, 0);
 
       renderer = new THREE.WebGLRenderer({ antialias: true });
       renderer.setSize(window.innerWidth, window.innerHeight);
@@ -72,22 +73,26 @@ export default function CreaturesPage() {
       // =====================================================================
       // Build one of each species, side by side on a shared turntable
       // =====================================================================
-      // The turntable is an empty group at the scene's center. Both
+      // The turntable is an empty group at the scene's center. All the
       // creatures are its CHILDREN, so spinning the turntable carries them
-      // around together — like two figurines on a rotating display stand.
+      // around together — like figurines on a rotating display stand.
       const turntable = new THREE.Group();
 
-      // Same size (1) for both species so the silhouette comparison is fair.
+      // Same size (1) for every species so the silhouette comparison is
+      // fair: round (friendly) vs long-and-low (predator) vs tall (grazer).
       const friendly = makeCreature(0x44aa88, 1); // teal = friendly
       const predator = makePredator(0x8b1e3f, 1); // dark red = dangerous
+      const grazer = makeGrazer(0xd9a441, 1); //    golden = gentle giant
 
-      // Stand them shoulder to shoulder, one on each side of the axis.
-      // The y offsets differ because the species have different leg lengths;
-      // these values put both sets of feet on the same invisible floor.
-      friendly.position.set(-1.3, 0.35, 0);
-      predator.position.set(1.3, 0.16, 0);
+      // Stand them in a row across the axis. The y offsets differ because
+      // each species has a different leg length (feet at 1.45 / 1.26 / 1.8
+      // below their group origins); these values put every foot on the
+      // same invisible floor at y = -1.10.
+      friendly.position.set(-2.2, 0.35, 0);
+      predator.position.set(2.2, 0.16, 0);
+      grazer.position.set(0, 0.7, 0); // tallest in the middle
 
-      turntable.add(friendly, predator);
+      turntable.add(friendly, predator, grazer);
       scene.add(turntable);
 
       // ---------------- Handle browser window resizing ----------------
