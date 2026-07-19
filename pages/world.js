@@ -8,9 +8,10 @@
 //   2. Sky-blue background + matching fog so hills dissolve at the horizon.
 //   3. A bright directional "sun" plus soft ambient fill light.
 //   4. A playable character — a dark stick figure driven in THIRD person:
-//      click to lock the pointer, mouse to steer, WASD to walk. The
-//      character stays glued to the terrain, and the camera follows from
-//      behind and slightly above. Two abilities: E feeds the nearest
+//      click to lock the pointer, mouse to steer, WASD to walk, Space to
+//      jump one creature-hop high (with WASD steering mid-air). The
+//      character otherwise stays glued to the terrain, and the camera
+//      follows from behind and slightly above. Two abilities: E feeds the nearest
 //      creature within arm's reach (+30 energy, confirmed by a green
 //      sparkle), and F strikes the nearest predator (-10 energy), scaring
 //      it into fleeing directly away for several hops — with an arm swing
@@ -89,6 +90,9 @@ const TERRAIN_SEGMENTS = 64; // grid squares along each side
 const GRAVITY = 25;
 const HOP_UP_SPEED = 6.5; //      upward launch speed (units/sec)
 const HOP_FORWARD_SPEED = 3.5; // forward launch speed (units/sec)
+// The player's Space-bar jump borrows the creatures' launch speed (and
+// shares GRAVITY), so its arc peaks at exactly one creature-hop height.
+const PLAYER_JUMP_SPEED = HOP_UP_SPEED;
 
 // How long a creature stands still between hops (randomized in this range).
 const REST_TIME_MIN = 0.5;
@@ -654,6 +658,12 @@ export default function WorldPage() {
 
       let swingTimer = 0; // seconds left in the current attack arm-swing
 
+      // Jump state: the player's vertical speed, and whether the feet have
+      // left the ground. While grounded, vertical speed stays 0 and the
+      // figure is glued to the terrain; Space flips it airborne.
+      let playerVerticalVelocity = 0;
+      let playerAirborne = false;
+
       // =====================================================================
       // Sparkles — the little green "it worked" burst above a fed creature
       // =====================================================================
@@ -896,6 +906,15 @@ export default function WorldPage() {
         if (pointerLocked && !event.repeat) {
           if (event.code === "KeyE") tryFeed();
           if (event.code === "KeyF") tryAttack();
+          // Space — jump, but only from the ground (no double-jumps: being
+          // airborne simply ignores the press).
+          if (event.code === "Space") {
+            event.preventDefault(); // Space means "scroll down" to a browser
+            if (!playerAirborne) {
+              playerVerticalVelocity = PLAYER_JUMP_SPEED;
+              playerAirborne = true;
+            }
+          }
         }
       };
       onKeyUp = (event) => {
@@ -924,6 +943,10 @@ export default function WorldPage() {
         previousTime = now;
 
         // ---- Player movement (third person) ----
+        // Note this block runs mid-air too, on purpose: unlike the
+        // creatures (whose horizontal velocity is locked in at launch),
+        // the player keeps full WASD control during a jump and can steer
+        // or even reverse the arc while airborne.
         if (pointerLocked) {
           // The character always faces the mouse yaw, and W walks the way
           // it faces. sin/cos turn the yaw angle into a world direction —
@@ -969,9 +992,36 @@ export default function WorldPage() {
           }
         }
 
-        // Glue the character to the terrain every frame (even standing
-        // still). The figure's origin is its feet, so no offset is needed.
-        player.position.y = groundHeightAt(player.position.x, player.position.z);
+        // ---- Player vertical motion: standing or jumping ----
+        const playerGround = groundHeightAt(
+          player.position.x,
+          player.position.z
+        );
+        if (playerAirborne) {
+          // Mid-jump: the exact Euler integration the creatures' hops use
+          // (gravity bends velocity, velocity moves position), with the
+          // same launch speed and GRAVITY — so the arc peaks at exactly
+          // one creature-hop height (~0.85 units).
+          playerVerticalVelocity -= GRAVITY * dt;
+          player.position.y += playerVerticalVelocity * dt;
+
+          // Land only while FALLING — steering into an uphill slope can
+          // put the ground above us while we're still rising, and that
+          // shouldn't glue us down early.
+          if (
+            playerVerticalVelocity <= 0 &&
+            player.position.y <= playerGround
+          ) {
+            player.position.y = playerGround;
+            playerVerticalVelocity = 0;
+            playerAirborne = false;
+          }
+        } else {
+          // Grounded: glue the character to the terrain every frame (even
+          // standing still). The figure's origin is its feet, so no offset
+          // is needed — hills carry you up and down as you walk.
+          player.position.y = playerGround;
+        }
 
         // ---- Attack arm swing ----
         // swingTimer runs SWING_TIME -> 0. Mapping its progress through
@@ -1505,8 +1555,8 @@ export default function WorldPage() {
           fontSize: 13,
         }}
       >
-        click to play · WASD walk · E feed a creature · F scare a predator ·
-        Esc frees the mouse
+        click to play · WASD walk · Space jump · E feed a creature ·
+        F scare a predator · Esc frees the mouse
       </div>
     </>
   );
