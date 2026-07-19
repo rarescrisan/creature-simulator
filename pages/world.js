@@ -11,11 +11,12 @@
 //      click to lock the pointer, mouse to steer, WASD to walk, Space to
 //      jump one creature-hop high (with WASD steering mid-air). The
 //      character otherwise stays glued to the terrain, and the camera
-//      follows from behind and slightly above. Two abilities: E feeds the nearest
-//      creature within arm's reach (+30 energy, confirmed by a green
-//      sparkle), and F strikes the nearest predator (-10 energy), scaring
-//      it into fleeing directly away for several hops — with an arm swing
-//      to sell the hit.
+//      follows from behind and slightly above. Two abilities: E conjures a
+//      food pellet hovering in front of you that drops, bounces to rest,
+//      and becomes regular food creatures can eat (a green sparkle marks
+//      the meal); F strikes the nearest predator (-10 energy), scaring it
+//      into fleeing directly away for several hops — with an arm swing to
+//      sell the hit.
 //   5. A small white crosshair fixed at screen center.
 //   6. 40 friendly creatures scattered across the hills, each one snapped
 //      down so its feet rest exactly on the ground surface.
@@ -62,9 +63,15 @@ const MOUSE_SENSITIVITY = 0.0022; // radians of turn per pixel of mouse motion
 // ---------------------------------------------------------------------------
 // Player abilities
 // ---------------------------------------------------------------------------
-const ARM_REACH = 3.0; //    max distance for feeding or attacking
-const FEED_ENERGY = 30; //   energy the E ability gives a creature
+const ARM_REACH = 3.0; //    max distance for attacking
 const ATTACK_DAMAGE = 10; // energy the F ability takes from a predator
+// E conjures a food pellet instead of feeding a creature directly. The
+// pellet hovers briefly, then falls and bounces to rest:
+const FOOD_HOVER_TIME = 0.5; //  seconds it hangs in the air before dropping
+const FOOD_TOSS_SPEED = 1.5; //  gentle forward drift while it falls
+const FOOD_BOUNCE = 0.45; //     restitution: vertical speed kept per bounce
+const FOOD_FRICTION = 0.65; //   horizontal speed kept per bounce
+const FOOD_SETTLE_SPEED = 1.2; // impacts slower than this stop bouncing
 const FLEE_HOPS = 5; //      panic hops a struck predator makes before hunting again
 const SWING_TIME = 0.35; //  seconds the attack arm-swing lasts
 const SPARKLE_TIME = 0.8; // seconds the feed sparkle lives
@@ -373,6 +380,10 @@ export default function WorldPage() {
       // All food shares ONE geometry and ONE material — 50 meshes reusing
       // the same data is far cheaper than 50 copies of it.
       const foods = []; // the food meshes currently sitting on the ground
+      // Player-tossed pellets that are still hovering/falling/bouncing.
+      // They only graduate into `foods` (and become edible) once they've
+      // settled — creatures don't chase food that's still in the air.
+      const fallingFoods = [];
       const foodGeometry = new THREE.SphereGeometry(0.22, 6, 4); // faceted pellet
       const foodMaterial = new THREE.MeshStandardMaterial({
         color: 0xffffff,
@@ -695,11 +706,11 @@ export default function WorldPage() {
       }
 
       // =====================================================================
-      // Abilities — E feeds, F attacks
+      // Abilities — E tosses food, F attacks
       // =====================================================================
-      // Both abilities need the same search: the nearest non-dying animal
-      // in a list within ARM_REACH of the player, or null if nobody's close
-      // enough. Seeding the "best distance so far" AT the reach limit means
+      // The attack needs a search: the nearest non-dying animal in a list
+      // within ARM_REACH of the player, or null if nobody's close enough.
+      // Seeding the "best distance so far" AT the reach limit means
       // anything farther is never considered.
       function nearestInReach(list) {
         let nearest = null;
@@ -717,13 +728,33 @@ export default function WorldPage() {
         return nearest;
       }
 
-      // E — Feed: top up the nearest creature, confirm it with a sparkle.
-      function tryFeed() {
-        const creature = nearestInReach(creatures);
-        if (!creature) return; // nobody in reach: nothing happens
-        creature.energy = Math.min(100, creature.energy + FEED_ENERGY);
-        const pos = creature.group.position;
-        spawnSparkle(pos.x, pos.y + 2.0, pos.z); // just above its energy bar
+      // E — Toss food: conjure a pellet hovering at arm's length in front
+      // of the player, at chest height. It hangs for a beat (hoverTimer),
+      // then gravity takes over — the falling-food update in the animate
+      // loop handles the drop, the bounces, and settling into `foods`.
+      // Player-tossed pellets deliberately ignore FOOD_MAX: that cap
+      // paces the AUTOMATIC spawner; a deliberate keypress always works.
+      function tossFood() {
+        const food = new THREE.Mesh(foodGeometry, foodMaterial);
+        // "In front" = along the facing direction — the same sin/cos-of-yaw
+        // math that drives walking forward.
+        food.position.set(
+          player.position.x + Math.sin(viewYaw) * 1.6,
+          player.position.y + 1.4, // hover at chest height
+          player.position.z + Math.cos(viewYaw) * 1.6
+        );
+        scene.add(food);
+        fallingFoods.push({
+          mesh: food,
+          hoverTimer: FOOD_HOVER_TIME,
+          // A gentle forward drift, so the drop carries away from you and
+          // the bounces wander rather than landing at your feet.
+          velocity: new THREE.Vector3(
+            Math.sin(viewYaw) * FOOD_TOSS_SPEED,
+            0,
+            Math.cos(viewYaw) * FOOD_TOSS_SPEED
+          ),
+        });
       }
 
       // F — Attack: hurt the nearest predator and send it running.
@@ -904,7 +935,7 @@ export default function WorldPage() {
         // Abilities fire on the key PRESS, once — !event.repeat filters out
         // the auto-repeat events a held key streams after a moment.
         if (pointerLocked && !event.repeat) {
-          if (event.code === "KeyE") tryFeed();
+          if (event.code === "KeyE") tossFood();
           if (event.code === "KeyF") tryAttack();
           // Space — jump, but only from the ground (no double-jumps: being
           // airborne simply ignores the press).
@@ -1032,6 +1063,50 @@ export default function WorldPage() {
           swingTimer = Math.max(0, swingTimer - dt);
           const progress = 1 - swingTimer / SWING_TIME; // 0 -> 1 over the swing
           rightArm.rotation.x = -Math.sin(progress * Math.PI) * 2.2;
+        }
+
+        // ---- Tossed food: hover, drop, bounce, settle ----
+        for (let i = fallingFoods.length - 1; i >= 0; i--) {
+          const f = fallingFoods[i];
+
+          // The hover: suspended where it was conjured until the timer
+          // runs out — only then does gravity get switched on.
+          f.hoverTimer -= dt;
+          if (f.hoverTimer > 0) continue;
+
+          // Once falling: the same Euler integration as everything else.
+          f.velocity.y -= GRAVITY * dt;
+          f.mesh.position.x += f.velocity.x * dt;
+          f.mesh.position.y += f.velocity.y * dt;
+          f.mesh.position.z += f.velocity.z * dt;
+
+          // The pellet's center rides one radius (0.2) above the surface.
+          const foodGround =
+            groundHeightAt(f.mesh.position.x, f.mesh.position.z) + 0.2;
+
+          if (f.velocity.y < 0 && f.mesh.position.y <= foodGround) {
+            f.mesh.position.y = foodGround; // touch down this frame
+
+            if (-f.velocity.y > FOOD_SETTLE_SPEED) {
+              // BOUNCE. Flip the vertical velocity and keep only a
+              // fraction of it (restitution — the rest is "lost to the
+              // thud"), so each bounce is shorter than the last. Friction
+              // bleeds the horizontal roll the same way. The small random
+              // kick stands in for the slope deflection a full physics
+              // engine would compute from the surface normal — at pellet
+              // scale, a little scatter reads exactly like real bouncing.
+              f.velocity.y = -f.velocity.y * FOOD_BOUNCE;
+              f.velocity.x =
+                f.velocity.x * FOOD_FRICTION + (Math.random() - 0.5) * 0.6;
+              f.velocity.z =
+                f.velocity.z * FOOD_FRICTION + (Math.random() - 0.5) * 0.6;
+            } else {
+              // Too slow to bounce again: settle here and graduate into
+              // the regular foods list, where creatures can find it.
+              foods.push(f.mesh);
+              fallingFoods.splice(i, 1);
+            }
+          }
         }
 
         // ---- Sparkle bursts: drift upward, fade out, vanish ----
@@ -1241,6 +1316,13 @@ export default function WorldPage() {
               const dx = foods[f].position.x - body.position.x;
               const dz = foods[f].position.z - body.position.z;
               if (dx * dx + dz * dz < EAT_DISTANCE * EAT_DISTANCE) {
+                // A green sparkle marks the meal — the "it worked" cue,
+                // especially satisfying when it's food you tossed.
+                spawnSparkle(
+                  foods[f].position.x,
+                  foods[f].position.y + 1.0,
+                  foods[f].position.z
+                );
                 scene.remove(foods[f]);
                 foods.splice(f, 1);
                 // +30 energy, but never above full.
@@ -1555,7 +1637,7 @@ export default function WorldPage() {
           fontSize: 13,
         }}
       >
-        click to play · WASD walk · Space jump · E feed a creature ·
+        click to play · WASD walk · Space jump · E toss food ·
         F scare a predator · Esc frees the mouse
       </div>
     </>
