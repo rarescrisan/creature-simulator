@@ -48,12 +48,14 @@
 //      floors guarantee neither species dies out: below 10 creatures or
 //      2 predators, newcomers wander in from the wilds. Each refresh
 //      starts the world with a random 40-50 creatures and 4-5 predators.
-//  13. Predators: makePredator hunters roam the hills. They drain energy
-//      a bit slower than creatures, every hop homes in on the nearest
-//      living creature, and a pounce that lands on prey EATS it — the
-//      creature dies and the predator refuels. Their energy bars are
-//      violet (creatures' are green-to-red), and a dashboard in the
-//      corner counts the populations.
+//  13. Predators: makePredator hunters with an appetite model. Above 60
+//      energy they're sated — they wander and take no prey. Below 60 they
+//      hunt: every hop homes in on the nearest living creature, and a
+//      pounce that lands EATS it. Below 30 they're desperate: ground food
+//      is on the menu too, whenever it's closer than the nearest
+//      creature. Energy drains a bit slower than the creatures'. Their
+//      bars are violet (creatures' are green-to-red), and a dashboard in
+//      the corner counts the populations.
 
 import Link from "next/link";
 import { useEffect, useRef } from "react";
@@ -202,6 +204,12 @@ const PREDATOR_BAR_COLOR = 0xcc44dd;
 // creature eats it — the prey dies on the spot, the predator refuels.
 const CATCH_DISTANCE = 1.3;
 const PREY_ENERGY = 40; // energy a predator gains per creature eaten
+// Appetite thresholds. Above HUNT_BELOW a predator is sated — it only
+// wanders, and won't take prey even if it stumbles through a herd. Below
+// it, it hunts. Below SCAVENGE_BELOW it's desperate enough to also eat
+// ground food, whenever that's a closer meal than the nearest creature.
+const PREDATOR_HUNT_BELOW = 60;
+const PREDATOR_SCAVENGE_BELOW = 30;
 
 export default function WorldPage() {
   // Stable handle to the <div> below, so we can attach the WebGL <canvas>.
@@ -1524,28 +1532,54 @@ export default function WorldPage() {
                   body.position.x - player.position.x,
                   body.position.z - player.position.z
                 );
+              } else if (p.energy >= PREDATOR_HUNT_BELOW) {
+                // ---- Sated: energy is comfortable, so just amble ----
+                // Same wander as a contented creature: large random turns.
+                p.heading += (Math.random() - 0.5) * 1.6;
               } else {
-                // ---- Hunt: lock onto the nearest living creature ----
-                // Same squared-distance scan the creatures use for food.
-                let nearest = null;
-                let nearestDistSq = Infinity;
+                // ---- Hungry: pick a meal target for this hop ----
+                // Scan for the nearest living creature (squared distances,
+                // as everywhere), remembering the target's position rather
+                // than the animal, since a desperate predator may swap the
+                // target for a food pellet below.
+                let targetX = null;
+                let targetZ = null;
+                let targetDistSq = Infinity;
                 for (const prey of creatures) {
                   if (prey.dying) continue; // no chasing ghosts
                   const dx = prey.group.position.x - body.position.x;
                   const dz = prey.group.position.z - body.position.z;
                   const distSq = dx * dx + dz * dz;
-                  if (distSq < nearestDistSq) {
-                    nearestDistSq = distSq;
-                    nearest = prey;
+                  if (distSq < targetDistSq) {
+                    targetDistSq = distSq;
+                    targetX = prey.group.position.x;
+                    targetZ = prey.group.position.z;
                   }
                 }
-                if (nearest) {
+
+                // Desperate (below the scavenge threshold): ground food is
+                // on the menu too. It competes on the same terms —
+                // whichever meal is closest wins the hop.
+                if (p.energy < PREDATOR_SCAVENGE_BELOW) {
+                  for (const food of foods) {
+                    const dx = food.position.x - body.position.x;
+                    const dz = food.position.z - body.position.z;
+                    const distSq = dx * dx + dz * dz;
+                    if (distSq < targetDistSq) {
+                      targetDistSq = distSq;
+                      targetX = food.position.x;
+                      targetZ = food.position.z;
+                    }
+                  }
+                }
+
+                if (targetX !== null) {
                   p.heading = Math.atan2(
-                    nearest.group.position.x - body.position.x,
-                    nearest.group.position.z - body.position.z
+                    targetX - body.position.x,
+                    targetZ - body.position.z
                   );
                 } else {
-                  // No prey left in the world: prowl at random.
+                  // Nothing edible left in the world: prowl at random.
                   p.heading += (Math.random() - 0.5) * 1.6;
                 }
               }
@@ -1576,32 +1610,62 @@ export default function WorldPage() {
             // Mirrors how creatures eat food mid-hop. A living creature
             // inside CATCH_DISTANCE is eaten: it dies on the spot (the
             // usual fade — its own loop handles the rest) and the
-            // predator refuels.
-            for (const prey of creatures) {
-              if (prey.dying) continue;
-              const dx = prey.group.position.x - body.position.x;
-              const dz = prey.group.position.z - body.position.z;
-              if (dx * dx + dz * dz < CATCH_DISTANCE * CATCH_DISTANCE) {
-                startDying(prey);
-                p.energy = Math.min(100, p.energy + PREY_ENERGY);
+            // predator refuels. Gated on hunger: a SATED predator ambling
+            // through a herd is harmless.
+            if (p.energy < PREDATOR_HUNT_BELOW) {
+              for (const prey of creatures) {
+                if (prey.dying) continue;
+                const dx = prey.group.position.x - body.position.x;
+                const dz = prey.group.position.z - body.position.z;
+                if (dx * dx + dz * dz < CATCH_DISTANCE * CATCH_DISTANCE) {
+                  startDying(prey);
+                  p.energy = Math.min(100, p.energy + PREY_ENERGY);
 
-                // A successful hunt can afford a copy: 30% per creature
-                // eaten — doubled while the pack is nearly gone (below
-                // PREDATOR_BOOST_BELOW), 0% at the cap.
-                const duplicateChance =
-                  predators.length < PREDATOR_BOOST_BELOW
-                    ? PREDATOR_EAT_DUPLICATE_CHANCE * 2
-                    : PREDATOR_EAT_DUPLICATE_CHANCE;
-                if (
-                  predators.length < PREDATOR_MAX &&
-                  Math.random() < duplicateChance
-                ) {
-                  spawnPredator(
-                    body.position.x + (Math.random() - 0.5) * 4,
-                    body.position.z + (Math.random() - 0.5) * 4
-                  );
+                  // A successful hunt can afford a copy: 30% per creature
+                  // eaten — doubled while the pack is nearly gone (below
+                  // PREDATOR_BOOST_BELOW), 0% at the cap.
+                  const duplicateChance =
+                    predators.length < PREDATOR_BOOST_BELOW
+                      ? PREDATOR_EAT_DUPLICATE_CHANCE * 2
+                      : PREDATOR_EAT_DUPLICATE_CHANCE;
+                  if (
+                    predators.length < PREDATOR_MAX &&
+                    Math.random() < duplicateChance
+                  ) {
+                    spawnPredator(
+                      body.position.x + (Math.random() - 0.5) * 4,
+                      body.position.z + (Math.random() - 0.5) * 4
+                    );
+                  }
+                  break; // one prey per pounce
                 }
-                break; // one prey per pounce
+              }
+            }
+
+            // ---- Desperate scavenging: eat food off the ground ----
+            // Only below the scavenge threshold. Same touch test as the
+            // creatures' eating, and the pellet's own worth (white 30,
+            // red 15, green 45) is what the predator gains. No duplication
+            // roll here — only eating a CREATURE can grow the pack.
+            if (p.energy < PREDATOR_SCAVENGE_BELOW) {
+              for (let f = foods.length - 1; f >= 0; f--) {
+                const dx = foods[f].position.x - body.position.x;
+                const dz = foods[f].position.z - body.position.z;
+                if (dx * dx + dz * dz < EAT_DISTANCE * EAT_DISTANCE) {
+                  // The same green "meal" sparkle creatures get.
+                  spawnSparkle(
+                    foods[f].position.x,
+                    foods[f].position.y + 1.0,
+                    foods[f].position.z
+                  );
+                  scene.remove(foods[f]);
+                  p.energy = Math.min(
+                    100,
+                    p.energy + foods[f].userData.energy
+                  );
+                  foods.splice(f, 1);
+                  break; // one pellet per hop
+                }
               }
             }
 
