@@ -47,6 +47,7 @@
 //      are green-to-red), and a dashboard in the corner counts the
 //      populations.
 
+import Link from "next/link";
 import { useEffect, useRef } from "react";
 import { makeCreature, makePredator } from "../lib/creatures";
 
@@ -1649,14 +1650,37 @@ export default function WorldPage() {
         />
       </div>
 
-      {/* Dashboard: live population counts in the top-left corner. The
-          render loop fills it in via statsRef (textContent), so it updates
-          every frame without any React re-renders. */}
+      {/* Menu button: back to the landing page at "/". Unlike the other
+          overlays this one IS clickable (no pointerEvents: none) — if the
+          mouse is captured by the world, press Esc first to free the
+          cursor, then click. Next's <Link> swaps pages client-side. */}
+      <Link
+        href="/"
+        style={{
+          position: "fixed",
+          top: 16,
+          left: 16,
+          color: "rgba(255, 255, 255, 0.9)",
+          background: "rgba(0, 0, 0, 0.45)",
+          padding: "6px 14px",
+          borderRadius: 8,
+          fontFamily: "system-ui, sans-serif",
+          fontSize: 13,
+          textDecoration: "none",
+          cursor: "pointer",
+        }}
+      >
+        Menu
+      </Link>
+
+      {/* Dashboard: live population counts, just below the Menu button.
+          The render loop fills it in via statsRef (textContent), so it
+          updates every frame without any React re-renders. */}
       <div
         ref={statsRef}
         style={{
           position: "fixed",
-          top: 16,
+          top: 56,
           left: 16,
           pointerEvents: "none",
           color: "rgba(255, 255, 255, 0.9)",
