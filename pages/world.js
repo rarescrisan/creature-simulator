@@ -167,8 +167,8 @@ const FOOT_OFFSET = 1.42;
 // ---------------------------------------------------------------------------
 // Survival tuning — energy, food, death
 // ---------------------------------------------------------------------------
-const ENERGY_IDLE_DRAIN = 0.8; //  energy/sec just for being alive
-const ENERGY_MOVE_DRAIN = 3.0; //  EXTRA energy/sec while airborne — moving costs
+const ENERGY_IDLE_DRAIN = 0.4; //  energy/sec just for being alive
+const ENERGY_MOVE_DRAIN = 1.5; //  EXTRA energy/sec while airborne — moving costs
 const HUNGRY_THRESHOLD = 60; //    below this, seek food instead of wandering
 const CRITICAL_THRESHOLD = 10; //  below this, flash as a warning
 const FOOD_ENERGY = 30; //         energy in a regular WHITE food (cap still 100)
@@ -204,9 +204,9 @@ const HERD_TURN = 0.65;
 // Starting predators are re-rolled each refresh too: 4 or 5.
 const PREDATOR_COUNT = 4 + Math.floor(Math.random() * 2);
 const PREDATOR_MAX = 6; // reproduction stops at this population
-// Predators burn energy a bit slower than creatures (0.8 idle / 3.0 moving).
-const PREDATOR_IDLE_DRAIN = 0.5;
-const PREDATOR_MOVE_DRAIN = 2.0;
+// Predators burn energy a bit slower than creatures (0.4 idle / 1.5 moving).
+const PREDATOR_IDLE_DRAIN = 0.25;
+const PREDATOR_MOVE_DRAIN = 1.0;
 // Hunters barely pause between hops — always stalking.
 const PREDATOR_REST_MIN = 0.4;
 const PREDATOR_REST_MAX = 1.0;
