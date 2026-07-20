@@ -24,7 +24,9 @@
 //      down each frame, and it travels by hopping in parabolic arcs —
 //      launch up-and-forward, arc through the air, land on the terrain.
 //   8. Scenery: 30 low-poly trees (cylinder trunk + cone top) and 15 gray
-//      squashed-sphere rocks, each planted ON the ground surface.
+//      squashed-sphere rocks, each planted ON the ground surface. Trees
+//      GROW over time toward a size cap, and once big enough they host
+//      mushrooms around their base that regrow after being grazed.
 //   9. Biomes: the terrain is vertex-colored by altitude — gray-green in
 //      the low valleys, fading to rocky gray-brown on the high hills.
 //  10. Survival: every creature has 0-100 energy that drains over time
@@ -95,6 +97,20 @@ const CREATURE_COUNT = 40 + Math.floor(Math.random() * 11);
 const CREATURE_MAX = 50; // reproduction stops at this population
 const TREE_COUNT = 30;
 const ROCK_COUNT = 15;
+
+// ---------------------------------------------------------------------------
+// Tree growth
+// ---------------------------------------------------------------------------
+// Trees start small and grow continuously. Because a tree group's origin
+// is at the base of its trunk, growing is just scaling the whole group —
+// it rises out of the ground with no geometry rebuilding.
+const TREE_GROW_RATE = 0.012; //   size per second: sapling to full in ~2 min
+const TREE_MAX_SIZE = 2.0; //      the growth limit — a reasonably big tree
+// Big trees host food: once a tree reaches MUSHROOM_SIZE, mushrooms sprout
+// around its base and REGROW over time after creatures graze them away.
+const TREE_MUSHROOM_SIZE = 1.4; //  minimum size to host mushrooms
+const TREE_MUSHROOM_MAX = 3; //     mushrooms per tree at once
+const TREE_MUSHROOM_REGROW = 12; // seconds between regrowth attempts
 
 // ---------------------------------------------------------------------------
 // Reproduction — tied to eating
@@ -482,6 +498,23 @@ export default function WorldPage() {
 
       let foodTimer = 0; // accumulates frame time; spawns when it fills up
 
+      // Weighted variety roll on a single 0..1 number:
+      //   0.0 - 0.6  white  (the staple, 60%)
+      //   0.6 - 0.8  red    (20%)
+      //   0.8 - 1.0  yellow (20%)
+      // Shared by the wild patches (one roll per clump) and the tree-base
+      // mushrooms (one roll each).
+      function rollMushroomVariety() {
+        const roll = Math.random();
+        if (roll >= 0.8) {
+          return { capMaterial: capMaterialYellow, energy: FOOD_ENERGY_YELLOW };
+        }
+        if (roll >= 0.6) {
+          return { capMaterial: capMaterialRed, energy: FOOD_ENERGY_RED };
+        }
+        return { capMaterial: capMaterialWhite, energy: FOOD_ENERGY };
+      }
+
       // The NATURAL spawner is the only source of red and yellow mushrooms
       // — the player's E key always conjures plain white (see tossFood).
       // Mushrooms sprout the way real ones do: in a PATCH — one spot, one
@@ -490,21 +523,8 @@ export default function WorldPage() {
         const clumpX = (Math.random() - 0.5) * 200;
         const clumpZ = (Math.random() - 0.5) * 200;
 
-        // Weighted variety roll, ONCE per clump (the whole patch is the
-        // same species):
-        //   0.0 - 0.6  white  (the staple, 60%)
-        //   0.6 - 0.8  red    (20%)
-        //   0.8 - 1.0  yellow (20%)
-        const roll = Math.random();
-        let capMaterial = capMaterialWhite;
-        let energy = FOOD_ENERGY;
-        if (roll >= 0.8) {
-          capMaterial = capMaterialYellow;
-          energy = FOOD_ENERGY_YELLOW;
-        } else if (roll >= 0.6) {
-          capMaterial = capMaterialRed;
-          energy = FOOD_ENERGY_RED;
-        }
+        // One variety roll per clump: the whole patch is the same species.
+        const { capMaterial, energy } = rollMushroomVariety();
 
         // 2 to 4 mushrooms, each a few steps from the clump's center.
         const count = 2 + Math.floor(Math.random() * 3);
@@ -975,6 +995,10 @@ export default function WorldPage() {
       }
 
       // ---- Plant the trees ----
+      // Trees are STATEFUL now: each entry tracks its current size (they
+      // grow toward TREE_MAX_SIZE in the animate loop) and the mushrooms
+      // living at its base once it's big enough to host them.
+      const trees = [];
       for (let i = 0; i < TREE_COUNT; i++) {
         let x, z;
         do {
@@ -983,14 +1007,26 @@ export default function WorldPage() {
           // Same re-roll as the creatures: don't plant a tree on the player.
         } while (Math.hypot(x - 0, z - 26) < 6);
 
-        const tree = makeTree(0.8 + Math.random() * 0.7); // varied heights
+        // Every tree is built at size 1 and then SCALED to its current
+        // size — growing later is just moving that scale, no rebuilding.
+        const group = makeTree(1);
+        const startSize = 0.5 + Math.random() * 0.7; // saplings to mid-size
+        group.scale.setScalar(startSize);
 
         // Planting: the group origin is the trunk base, so ground height IS
         // the right y — minus a 0.1 sink so on sloped triangles the whole
         // trunk rim stays in contact instead of the downhill edge floating.
-        tree.position.set(x, groundHeightAt(x, z) - 0.1, z);
-        tree.rotation.y = Math.random() * Math.PI * 2; // hide the repetition
-        scene.add(tree);
+        group.position.set(x, groundHeightAt(x, z) - 0.1, z);
+        group.rotation.y = Math.random() * Math.PI * 2; // hide the repetition
+        scene.add(group);
+
+        trees.push({
+          group,
+          size: startSize,
+          mushrooms: [], // the food mushrooms currently at this tree's base
+          // Stagger the first sprouts so host trees don't all fruit at once.
+          mushroomTimer: Math.random() * TREE_MUSHROOM_REGROW,
+        });
       }
 
       // ---- Scatter the rocks ----
@@ -1264,6 +1300,59 @@ export default function WorldPage() {
         while (foodTimer >= FOOD_SPAWN_INTERVAL) {
           foodTimer -= FOOD_SPAWN_INTERVAL;
           spawnFoodClump(); // each tick sprouts a whole patch, not one
+        }
+
+        // ---- Trees: grow toward the cap; big ones fruit mushrooms ----
+        for (const tree of trees) {
+          // Growth: creep the size up and re-apply it as the group's
+          // scale. Origin-at-the-trunk-base means the tree rises out of
+          // the ground rather than inflating through it.
+          if (tree.size < TREE_MAX_SIZE) {
+            tree.size = Math.min(
+              TREE_MAX_SIZE,
+              tree.size + TREE_GROW_RATE * dt
+            );
+            tree.group.scale.setScalar(tree.size);
+          }
+
+          // Fruiting: only trees past the hosting size.
+          if (tree.size >= TREE_MUSHROOM_SIZE) {
+            // Eaten mushrooms were scene.remove()d, which clears their
+            // .parent — that's how the tree notices its base has been
+            // grazed and makes room to regrow.
+            if (tree.mushrooms.length > 0) {
+              tree.mushrooms = tree.mushrooms.filter((m) => m.parent);
+            }
+
+            tree.mushroomTimer -= dt;
+            if (tree.mushroomTimer <= 0) {
+              // Re-arm regardless of whether a sprout happens, so a full
+              // base just quietly waits a cycle rather than spamming rolls.
+              tree.mushroomTimer =
+                TREE_MUSHROOM_REGROW * (0.75 + Math.random() * 0.5);
+
+              if (
+                tree.mushrooms.length < TREE_MUSHROOM_MAX &&
+                foods.length < FOOD_MAX
+              ) {
+                // Sprout one mushroom nestled by the trunk: a random
+                // compass angle, just outside the trunk's radius.
+                const angle = Math.random() * Math.PI * 2;
+                const distance = tree.size * (0.35 + Math.random() * 0.35);
+                const mx = tree.group.position.x + Math.sin(angle) * distance;
+                const mz = tree.group.position.z + Math.cos(angle) * distance;
+
+                // Tree-base mushrooms roll their variety individually —
+                // one lucky tree can host white, red, AND yellow at once.
+                const { capMaterial, energy } = rollMushroomVariety();
+                const mushroom = makeFoodMushroom(capMaterial, energy);
+                mushroom.position.set(mx, groundHeightAt(mx, mz), mz);
+                scene.add(mushroom);
+                foods.push(mushroom); // edible like any other food
+                tree.mushrooms.push(mushroom); // and tracked by its host
+              }
+            }
+          }
         }
 
         // ---- Creature update: energy, hops, eating, death ----
