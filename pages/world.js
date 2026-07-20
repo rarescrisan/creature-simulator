@@ -28,10 +28,11 @@
 //   9. Biomes: the terrain is vertex-colored by altitude — gray-green in
 //      the low valleys, fading to rocky gray-brown on the high hills.
 //  10. Survival: every creature has 0-100 energy that drains over time
-//      (faster while hopping). Food spawns on the terrain every few
-//      seconds in three varieties — white (+30), red (+15), green (+45);
-//      red and green only occur in the wild, never from the player. A
-//      hungry creature (energy < 60) hops toward the nearest food and
+//      (faster while hopping). Food grows as low-poly MUSHROOMS, sprouting
+//      every second in same-species patches of 2-4. Cap color marks the
+//      variety — white (+30), red (+15), yellow (+45); red and yellow
+//      only occur in the wild, never from the player. A hungry creature
+//      (energy < 60) hops toward the nearest food and
 //      eats it. Each creature shows its energy as
 //      a tiny floating bar; below 10 energy it flashes, and at 0 it dies —
 //      fading out and leaving the world.
@@ -156,11 +157,11 @@ const HUNGRY_THRESHOLD = 60; //    below this, seek food instead of wandering
 const CRITICAL_THRESHOLD = 10; //  below this, flash as a warning
 const FOOD_ENERGY = 30; //         energy in a regular WHITE food (cap still 100)
 // The wild-only varieties, derived from the white value so retuning one
-// number retunes all three: red is 50% less, green is 50% more.
-const FOOD_ENERGY_RED = FOOD_ENERGY * 0.5; //   15 — poor pickings
-const FOOD_ENERGY_GREEN = FOOD_ENERGY * 1.5; // 45 — a lucky find
-const FOOD_SPAWN_INTERVAL = 1.5; // seconds between new food spawns
-const FOOD_MAX = 50; //            food on the ground never exceeds this
+// number retunes all three: red is 50% less, yellow is 50% more.
+const FOOD_ENERGY_RED = FOOD_ENERGY * 0.5; //    15 — poor pickings
+const FOOD_ENERGY_YELLOW = FOOD_ENERGY * 1.5; // 45 — a lucky find
+const FOOD_SPAWN_INTERVAL = 1.0; // seconds between mushroom CLUMPS sprouting
+const FOOD_MAX = 70; //            mushrooms on the ground never exceed this
 const EAT_DISTANCE = 1.2; //       how close counts as "touching" a food
 const DEATH_FADE_TIME = 1.5; //    seconds to fade out after energy hits 0
 
@@ -436,60 +437,91 @@ export default function WorldPage() {
       // They only graduate into `foods` (and become edible) once they've
       // settled — creatures don't chase food that's still in the air.
       const fallingFoods = [];
-      const foodGeometry = new THREE.SphereGeometry(0.22, 6, 4); // faceted pellet
+      // Food grows as little low-poly MUSHROOMS: a shared low-segment stem
+      // and cap geometry, with the CAP's color marking the variety. Each
+      // mushroom is a Group whose origin is the BASE of the stem, so
+      // planting one is just position.y = ground height — the same trick
+      // the trees use.
+      const stemGeometry = new THREE.CylinderGeometry(0.07, 0.1, 0.26, 5);
+      const capGeometry = new THREE.ConeGeometry(0.26, 0.2, 6);
+      const stemMaterial = new THREE.MeshStandardMaterial({
+        color: 0xd8cdb6, // pale mushroom-flesh beige, shared by all stems
+        flatShading: true,
+      });
+      // One cap material per variety, shared by every mushroom of its kind.
+      // (The +45 variety used to be green; it's a golden yellow now — reads
+      // more like a prized chanterelle.)
+      const capMaterialWhite = new THREE.MeshStandardMaterial({
+        color: 0xf2f2f2,
+        flatShading: true,
+      });
+      const capMaterialRed = new THREE.MeshStandardMaterial({
+        color: 0xd94f4f,
+        flatShading: true,
+      });
+      const capMaterialYellow = new THREE.MeshStandardMaterial({
+        color: 0xe8c34a,
+        flatShading: true,
+      });
 
-      // Three varieties, one material each (still shared across all pellets
-      // of that color). Each pellet carries its own energy value in
-      // userData — Three.js's designated pouch for app data on an object —
-      // so the eating code just reads the pellet's worth off the mesh.
-      const foodMaterialWhite = new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        flatShading: true,
-      });
-      const foodMaterialRed = new THREE.MeshStandardMaterial({
-        color: 0xe25b5b,
-        flatShading: true,
-      });
-      const foodMaterialGreen = new THREE.MeshStandardMaterial({
-        color: 0x58c85f,
-        flatShading: true,
-      });
+      // Each mushroom carries its energy value in userData — Three.js's
+      // designated pouch for app data — so the eating code reads the worth
+      // off whatever it just ate.
+      function makeFoodMushroom(capMaterial, energy) {
+        const mushroom = new THREE.Group(); // origin at the stem's base
+        const stem = new THREE.Mesh(stemGeometry, stemMaterial);
+        stem.position.y = 0.13; // half the stem height: base sits at y=0
+        const cap = new THREE.Mesh(capGeometry, capMaterial);
+        cap.position.y = 0.32; // perched on the stem top
+        mushroom.add(stem, cap);
+        // Random facing so the 6-sided caps don't all align.
+        mushroom.rotation.y = Math.random() * Math.PI * 2;
+        mushroom.userData.energy = energy;
+        return mushroom;
+      }
 
       let foodTimer = 0; // accumulates frame time; spawns when it fills up
 
-      // The NATURAL spawner is the only source of red and green food — the
-      // player's E key always conjures plain white (see tossFood).
-      function spawnFood() {
-        if (foods.length >= FOOD_MAX) return; // don't flood the world
-        const x = (Math.random() - 0.5) * 200;
-        const z = (Math.random() - 0.5) * 200;
+      // The NATURAL spawner is the only source of red and yellow mushrooms
+      // — the player's E key always conjures plain white (see tossFood).
+      // Mushrooms sprout the way real ones do: in a PATCH — one spot, one
+      // species, several mushrooms scattered around it.
+      function spawnFoodClump() {
+        const clumpX = (Math.random() - 0.5) * 200;
+        const clumpZ = (Math.random() - 0.5) * 200;
 
-        // Weighted variety roll on a single 0..1 number:
-        //   0.0 - 0.6  white (the staple, 60%)
-        //   0.6 - 0.8  red   (20%)
-        //   0.8 - 1.0  green (20%)
+        // Weighted variety roll, ONCE per clump (the whole patch is the
+        // same species):
+        //   0.0 - 0.6  white  (the staple, 60%)
+        //   0.6 - 0.8  red    (20%)
+        //   0.8 - 1.0  yellow (20%)
         const roll = Math.random();
-        let material = foodMaterialWhite;
+        let capMaterial = capMaterialWhite;
         let energy = FOOD_ENERGY;
         if (roll >= 0.8) {
-          material = foodMaterialGreen;
-          energy = FOOD_ENERGY_GREEN;
+          capMaterial = capMaterialYellow;
+          energy = FOOD_ENERGY_YELLOW;
         } else if (roll >= 0.6) {
-          material = foodMaterialRed;
+          capMaterial = capMaterialRed;
           energy = FOOD_ENERGY_RED;
         }
 
-        const food = new THREE.Mesh(foodGeometry, material);
-        food.userData.energy = energy; // the pellet remembers its own worth
-        // Sit the pellet on the surface (its radius keeps it poking out).
-        food.position.set(x, groundHeightAt(x, z) + 0.2, z);
-        scene.add(food);
-        foods.push(food);
+        // 2 to 4 mushrooms, each a few steps from the clump's center.
+        const count = 2 + Math.floor(Math.random() * 3);
+        for (let i = 0; i < count; i++) {
+          if (foods.length >= FOOD_MAX) return; // don't flood the world
+          const x = clumpX + (Math.random() - 0.5) * 5;
+          const z = clumpZ + (Math.random() - 0.5) * 5;
+          const mushroom = makeFoodMushroom(capMaterial, energy);
+          mushroom.position.set(x, groundHeightAt(x, z), z);
+          scene.add(mushroom);
+          foods.push(mushroom);
+        }
       }
 
-      // A starter batch, so the first hungry creatures have targets before
-      // the spawn clock has produced anything.
-      for (let i = 0; i < 8; i++) spawnFood();
+      // A few starter patches, so the first hungry creatures have targets
+      // before the spawn clock has produced anything.
+      for (let i = 0; i < 4; i++) spawnFoodClump();
 
       // =====================================================================
       // Energy bars — a tiny HUD bar floating above each creature
@@ -832,10 +864,9 @@ export default function WorldPage() {
       // Player-tossed pellets deliberately ignore FOOD_MAX: that cap
       // paces the AUTOMATIC spawner; a deliberate keypress always works.
       function tossFood() {
-        // Always the plain white staple — the rarer red/green varieties
+        // Always the plain white staple — the rarer red/yellow varieties
         // exist only in the wild, from the natural spawner.
-        const food = new THREE.Mesh(foodGeometry, foodMaterialWhite);
-        food.userData.energy = FOOD_ENERGY;
+        const food = makeFoodMushroom(capMaterialWhite, FOOD_ENERGY);
         // "In front" = along the facing direction — the same sin/cos-of-yaw
         // math that drives walking forward.
         food.position.set(
@@ -1180,9 +1211,12 @@ export default function WorldPage() {
           f.mesh.position.y += f.velocity.y * dt;
           f.mesh.position.z += f.velocity.z * dt;
 
-          // The pellet's center rides one radius (0.2) above the surface.
-          const foodGround =
-            groundHeightAt(f.mesh.position.x, f.mesh.position.z) + 0.2;
+          // The mushroom's origin is the base of its stem, so "on the
+          // ground" is simply the ground height itself.
+          const foodGround = groundHeightAt(
+            f.mesh.position.x,
+            f.mesh.position.z
+          );
 
           if (f.velocity.y < 0 && f.mesh.position.y <= foodGround) {
             f.mesh.position.y = foodGround; // touch down this frame
@@ -1229,7 +1263,7 @@ export default function WorldPage() {
         foodTimer += dt;
         while (foodTimer >= FOOD_SPAWN_INTERVAL) {
           foodTimer -= FOOD_SPAWN_INTERVAL;
-          spawnFood();
+          spawnFoodClump(); // each tick sprouts a whole patch, not one
         }
 
         // ---- Creature update: energy, hops, eating, death ----
