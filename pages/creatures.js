@@ -12,6 +12,7 @@
 // with the mouse at any time — horizontal drag adds your own spin on top
 // of the automatic one, vertical drag orbits the camera up and down.
 
+import Link from "next/link";
 import { useEffect, useRef } from "react";
 import { makeCreature, makeGrazer, makePredator } from "../lib/creatures";
 
@@ -199,16 +200,39 @@ export default function CreaturesPage() {
     };
   }, []);
 
-  // Full-screen <div> that Three.js fills with its canvas.
   return (
-    <div
-      ref={mountRef}
-      style={{
-        width: "100vw",
-        height: "100vh",
-        margin: 0,
-        overflow: "hidden",
-      }}
-    />
+    <>
+      {/* Full-screen <div> that Three.js fills with its canvas. */}
+      <div
+        ref={mountRef}
+        style={{
+          width: "100vw",
+          height: "100vh",
+          margin: 0,
+          overflow: "hidden",
+        }}
+      />
+
+      {/* Menu button: back to the landing page at "/" — identical to the
+          world page's. Next's <Link> swaps pages client-side. */}
+      <Link
+        href="/"
+        style={{
+          position: "fixed",
+          top: 16,
+          left: 16,
+          color: "rgba(255, 255, 255, 0.9)",
+          background: "rgba(0, 0, 0, 0.45)",
+          padding: "6px 14px",
+          borderRadius: 8,
+          fontFamily: "system-ui, sans-serif",
+          fontSize: 13,
+          textDecoration: "none",
+          cursor: "pointer",
+        }}
+      >
+        Menu
+      </Link>
+    </>
   );
 }
