@@ -7,6 +7,10 @@
 // The factory functions themselves (makeCreature, makePredator) now live in
 // lib/creatures.js so this page AND the world page share one copy — design
 // tweaks made there show up in both places.
+//
+// Inspecting: the turntable slowly rotates on its own, and you can DRAG
+// with the mouse at any time — horizontal drag adds your own spin on top
+// of the automatic one, vertical drag orbits the camera up and down.
 
 import { useEffect, useRef } from "react";
 import { makeCreature, makeGrazer, makePredator } from "../lib/creatures";
@@ -29,6 +33,10 @@ export default function CreaturesPage() {
     let renderer = null;
     let animationFrameId = null;
     let onWindowResize = null;
+    // Drag-to-inspect listeners, tracked so cleanup can remove them.
+    let onPointerDown = null;
+    let onPointerMove = null;
+    let onPointerUp = null;
 
     const script = document.createElement("script");
     script.src = THREE_CDN_URL;
@@ -50,11 +58,11 @@ export default function CreaturesPage() {
         0.1,
         1000
       );
-      // Camera slightly above center and pulled back far enough to frame
-      // all three creatures — including the grazer's head — as the
-      // turntable swings them around.
-      camera.position.set(0, 0.9, 6.2);
-      camera.lookAt(0, 0.1, 0);
+      // The camera rides an orbit arc around the turntable's center —
+      // its exact spot is computed every frame in the animate loop from
+      // the drag-controlled elevation angle. These numbers define the arc:
+      const ORBIT_RADIUS = 6.3; // distance from the stand's center
+      const LOOK_AT_Y = 0.1; //   aim point (roughly the creatures' middles)
 
       renderer = new THREE.WebGLRenderer({ antialias: true });
       renderer.setSize(window.innerWidth, window.innerHeight);
@@ -95,6 +103,49 @@ export default function CreaturesPage() {
       turntable.add(friendly, predator, grazer);
       scene.add(turntable);
 
+      // ---------------- Drag to inspect ----------------
+      // Two angles, both driven by dragging, both stacked on top of the
+      // automatic motion rather than replacing it:
+      //   dragYaw  — extra turntable spin from horizontal dragging. The
+      //              auto-rotation keeps ticking underneath, so releasing
+      //              the mouse never freezes the display.
+      //   orbitPhi — the camera's elevation on its orbit arc, from
+      //              vertical dragging. Clamped between just below level
+      //              and nearly overhead.
+      let dragging = false;
+      let lastPointerX = 0;
+      let lastPointerY = 0;
+      let dragYaw = 0;
+      let orbitPhi = 0.13; // matches the page's original camera height
+
+      // Pointer events cover mouse, trackpad, and touch with one API.
+      onPointerDown = (event) => {
+        dragging = true;
+        lastPointerX = event.clientX;
+        lastPointerY = event.clientY;
+        renderer.domElement.style.cursor = "grabbing";
+      };
+      // Move/up listen on the WINDOW, not the canvas: a drag that wanders
+      // (or releases) outside the window edge still ends cleanly instead
+      // of leaving the turntable stuck to the cursor.
+      onPointerMove = (event) => {
+        if (!dragging) return;
+        // Pixels moved since the last event, scaled into radians.
+        dragYaw += (event.clientX - lastPointerX) * 0.005;
+        orbitPhi -= (event.clientY - lastPointerY) * 0.004;
+        orbitPhi = Math.max(-0.2, Math.min(1.2, orbitPhi));
+        lastPointerX = event.clientX;
+        lastPointerY = event.clientY;
+      };
+      onPointerUp = () => {
+        dragging = false;
+        renderer.domElement.style.cursor = "grab";
+      };
+      renderer.domElement.style.cursor = "grab"; // advertise draggability
+      renderer.domElement.addEventListener("pointerdown", onPointerDown);
+      window.addEventListener("pointermove", onPointerMove);
+      window.addEventListener("pointerup", onPointerUp);
+
       // ---------------- Handle browser window resizing ----------------
       onWindowResize = () => {
         camera.aspect = window.innerWidth / window.innerHeight;
@@ -104,10 +155,24 @@ export default function CreaturesPage() {
       window.addEventListener("resize", onWindowResize);
 
       // ---------------- Animation loop ----------------
-      // Rotate the turntable slowly around the vertical (y) axis — both
-      // creatures ride it, so every side of each silhouette comes into view.
+      let autoAngle = 0; // the ever-advancing automatic spin
+
       const animate = () => {
-        turntable.rotation.y += 0.005; // slow spin (radians per frame)
+        // The turntable's final rotation is automatic spin + drag offset.
+        // Because autoAngle keeps advancing even mid-drag, the subtle
+        // rotation never stops — dragging just shifts your viewing angle.
+        autoAngle += 0.005; // slow spin (radians per frame)
+        turntable.rotation.y = autoAngle + dragYaw;
+
+        // Place the camera on its orbit arc at the drag-controlled
+        // elevation: sin lifts it, cos pulls it back, and it always aims
+        // at the same point so the creatures stay centered.
+        camera.position.set(
+          0,
+          LOOK_AT_Y + Math.sin(orbitPhi) * ORBIT_RADIUS,
+          Math.cos(orbitPhi) * ORBIT_RADIUS
+        );
+        camera.lookAt(0, LOOK_AT_Y, 0);
 
         renderer.render(scene, camera);
         animationFrameId = requestAnimationFrame(animate);
@@ -122,7 +187,11 @@ export default function CreaturesPage() {
     return () => {
       if (animationFrameId !== null) cancelAnimationFrame(animationFrameId);
       if (onWindowResize) window.removeEventListener("resize", onWindowResize);
+      if (onPointerMove) window.removeEventListener("pointermove", onPointerMove);
+      if (onPointerUp) window.removeEventListener("pointerup", onPointerUp);
       if (renderer) {
+        if (onPointerDown)
+          renderer.domElement.removeEventListener("pointerdown", onPointerDown);
         renderer.dispose();
         renderer.domElement.remove();
       }
