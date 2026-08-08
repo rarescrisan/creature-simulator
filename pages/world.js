@@ -75,6 +75,9 @@ const THREE_CDN_URL =
 const PLAYER_WALK_SPEED = 10; //  world units per second
 const CAMERA_DISTANCE = 7; //     how far the third-person camera trails behind
 const MOUSE_SENSITIVITY = 0.0022; // radians of turn per pixel of mouse motion
+const WALK_CYCLE_SPEED = 9; //     radians per second the gait phase advances
+const WALK_SWING_AMPLITUDE = 0.55; // radians each leg/arm swings off center
+const WALK_BLEND_RATE = 8; //      how fast the swing fades in/out (per second)
 
 // ---------------------------------------------------------------------------
 // Player abilities
@@ -872,12 +875,20 @@ export default function WorldPage() {
         const limbGeometry = (length) =>
           new THREE.CylinderGeometry(0.05, 0.05, length, 5);
 
-        // Legs: ground (y=0) up to the hips (y=0.8). Cylinders center on
-        // their origin, so a 0.8 leg sits at y=0.4 to span 0..0.8.
+        // Legs: pivot groups AT the hips (y=0.8), cylinders hanging below —
+        // the same hinge trick the arms use, so the whole leg can swing
+        // forward/back during the walk cycle instead of staying rigid.
+        let leftLeg = null;
+        let rightLeg = null;
         for (const side of [-1, 1]) {
+          const hip = new THREE.Group();
+          hip.position.set(side * 0.12, 0.8, 0);
           const leg = new THREE.Mesh(limbGeometry(0.8), material);
-          leg.position.set(side * 0.12, 0.4, 0);
-          figure.add(leg);
+          leg.position.y = -0.4; // hang the leg below the hip pivot
+          hip.add(leg);
+          figure.add(hip);
+          if (side === -1) leftLeg = hip;
+          else rightLeg = hip;
         }
 
         // Torso: hips (0.8) to shoulders (1.5).
@@ -886,6 +897,7 @@ export default function WorldPage() {
         figure.add(torso);
 
         // Arms: pivot groups AT the shoulders, cylinders hanging below.
+        let leftArm = null;
         let rightArm = null;
         for (const side of [-1, 1]) {
           const shoulder = new THREE.Group();
@@ -894,7 +906,8 @@ export default function WorldPage() {
           arm.position.y = -0.325; // hang the arm below the pivot point
           shoulder.add(arm);
           figure.add(shoulder);
-          if (side === 1) rightArm = shoulder; // the attack arm
+          if (side === -1) leftArm = shoulder;
+          else rightArm = shoulder; // the attack arm
         }
 
         // Head: a small faceted sphere above the shoulders.
@@ -905,10 +918,16 @@ export default function WorldPage() {
         head.position.y = 1.78;
         figure.add(head);
 
-        return { figure, rightArm };
+        return { figure, leftArm, rightArm, leftLeg, rightLeg };
       }
 
-      const { figure: player, rightArm } = makeStickFigure();
+      const {
+        figure: player,
+        leftArm,
+        rightArm,
+        leftLeg,
+        rightLeg,
+      } = makeStickFigure();
       // Start where the first-person camera used to stand, facing the
       // middle of the world (heading π = facing -z, same convention as the
       // creatures: 0 faces +z).
@@ -917,6 +936,12 @@ export default function WorldPage() {
       scene.add(player);
 
       let swingTimer = 0; // seconds left in the current attack arm-swing
+
+      // Walk cycle: a phase that advances only while the player is actually
+      // moving, plus a 0..1 "blend" that eases the swing in/out so starting
+      // or stopping doesn't snap the limbs to a mid-stride pose.
+      let walkCyclePhase = 0;
+      let walkBlend = 0;
 
       // Jump state: the player's vertical speed, and whether the feet have
       // left the ground. While grounded, vertical speed stays 0 and the
@@ -1245,6 +1270,9 @@ export default function WorldPage() {
         // creatures (whose horizontal velocity is locked in at launch),
         // the player keeps full WASD control during a jump and can steer
         // or even reverse the arc while airborne.
+        // Tracked outside the block (and defaulted to false) so the walk
+        // cycle below can read it even when the pointer isn't locked.
+        let isMoving = false;
         if (pointerLocked) {
           // The character always faces the mouse yaw, and W walks the way
           // it faces. sin/cos turn the yaw angle into a world direction —
@@ -1277,6 +1305,7 @@ export default function WorldPage() {
           }
 
           const stepLength = Math.hypot(stepX, stepZ);
+          isMoving = stepLength > 0;
           if (stepLength > 0) {
             // ...normalize so diagonals aren't √2 faster, then scale by
             // speed and frame time.
@@ -1320,6 +1349,27 @@ export default function WorldPage() {
           // is needed — hills carry you up and down as you walk.
           player.position.y = playerGround;
         }
+
+        // ---- Walk cycle: swing arms and legs while moving ----
+        // The phase advances every frame regardless of motion; what turns
+        // the swing on and off is `walkBlend`, which eases toward 1 while
+        // isMoving and back to 0 while still — a smooth fade instead of a
+        // snap to (or from) a mid-stride pose whenever WASD is pressed or
+        // released.
+        walkCyclePhase += dt * WALK_CYCLE_SPEED;
+        const walkTarget = isMoving ? 1 : 0;
+        walkBlend += (walkTarget - walkBlend) * Math.min(1, WALK_BLEND_RATE * dt);
+
+        const walkSwing = Math.sin(walkCyclePhase) * WALK_SWING_AMPLITUDE * walkBlend;
+        // Opposite legs swing opposite directions, and each arm swings
+        // with the OPPOSITE-side leg — the natural contralateral gait
+        // (left leg forward pairs with right arm forward).
+        leftLeg.rotation.x = walkSwing;
+        rightLeg.rotation.x = -walkSwing;
+        leftArm.rotation.x = -walkSwing;
+        // The right arm is shared with the attack animation below, which
+        // takes priority — only drive it here when no attack is underway.
+        if (swingTimer <= 0) rightArm.rotation.x = walkSwing;
 
         // ---- Attack arm swing ----
         // swingTimer runs SWING_TIME -> 0. Mapping its progress through
