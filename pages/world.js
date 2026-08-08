@@ -59,6 +59,15 @@
 //      creature. Energy drains a bit slower than the creatures'. Their
 //      bars are violet (creatures' are green-to-red), and a dashboard in
 //      the corner counts the populations.
+//  14. Birth: a second, ambient path to a growing population (separate
+//      from the eat-and-duplicate chance above). A well-fed creature —
+//      above a tunable energy threshold, with company nearby and no
+//      predator around, and off its own cooldown — gives birth: its
+//      energy drops to 50, and a smaller baby appears beside it and grows
+//      to full size as it eats. Well-fed predators give birth the same
+//      way, minus the company/safety checks. Both species' energy
+//      threshold and cooldown are live-tunable from dashboard sliders,
+//      and a running total of each species' births shows in the corner.
 
 import Link from "next/link";
 import { useEffect, useRef } from "react";
@@ -134,6 +143,38 @@ const CREATURE_MIN = 10;
 const CREATURE_BOOST_BELOW = 20;
 const PREDATOR_MIN = 2;
 const PREDATOR_BOOST_BELOW = 3;
+
+// ---------------------------------------------------------------------------
+// Birth — a second, independent path to a growing population
+// ---------------------------------------------------------------------------
+// Unlike the eat-and-duplicate chance above (a dice roll at the moment of a
+// meal), birth is a CONDITION checked every frame: whenever an animal meets
+// it, it gives birth right then. A parent pays a flat energy cost and can't
+// give birth again until its own cooldown timer runs out.
+//
+// The *_DEFAULT constants below only seed the dashboard sliders — once the
+// page has mounted, the simulation always reads the sliders' live value
+// (the creatureBirthEnergyRef/creatureBirthCooldownRef/etc. refs in
+// WorldPage), so players can retune both numbers, per species, without a
+// reload.
+const CREATURE_BIRTH_ENERGY_DEFAULT = 80; //   min energy required to give birth
+const CREATURE_BIRTH_COOLDOWN_DEFAULT = 30; // seconds before the same parent can again
+const PREDATOR_BIRTH_ENERGY_DEFAULT = 80;
+const PREDATOR_BIRTH_COOLDOWN_DEFAULT = 60;
+const BIRTH_PARENT_ENERGY_AFTER = 50; //  energy cost of giving birth, both species
+const BABY_ENERGY = 40; //                energy a newborn starts with
+// A baby is spawned at a fraction of adult size and grows toward full size
+// (1) a little at a time each time it eats — see BABY_GROWTH_PER_MEAL where
+// creatures and predators gain energy from food/prey below.
+const BABY_GROWTH_START = 0.5;
+const BABY_GROWTH_PER_MEAL = 0.15;
+// Creatures additionally need company and safety to give birth: at least 2
+// other creatures within PROTECTION_RADIUS (so it's herds, not loners, that
+// grow) and no predator within SAFE_RADIUS (a hunted creature won't stop to
+// have a baby). Predators are solitary hunters, so neither check applies to
+// their own birth condition below.
+const CREATURE_BIRTH_PROTECTION_RADIUS = 10;
+const CREATURE_BIRTH_PREDATOR_SAFE_RADIUS = 15;
 
 // Terrain dimensions — used both to build the mesh and to look up heights.
 const TERRAIN_SIZE = 240; //    world units on each side
@@ -251,12 +292,53 @@ const PREY_ENERGY = 40; // energy a predator gains per creature eaten
 const PREDATOR_HUNT_BELOW = 60;
 const PREDATOR_SCAVENGE_BELOW = 30;
 
+// BirthSlider: one labeled <input type="range"> row for the birth-tuning
+// panel below, with a live numeric readout next to the label. The readout
+// is kept in sync via `labelRef` (plain DOM textContent) rather than React
+// state — see the panel's comment in WorldPage for why: the animate loop
+// reads the slider's value every frame through a ref too, and routing
+// either one through React state would re-render the component on every
+// tick of a drag for no benefit.
+function BirthSlider({ label, min, max, step, defaultValue, labelRef, onChange }) {
+  return (
+    <label style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+      <span>
+        {label}: <span ref={labelRef}>{defaultValue}</span>
+      </span>
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        defaultValue={defaultValue}
+        onChange={onChange}
+        style={{ width: 170 }}
+      />
+    </label>
+  );
+}
+
 export default function WorldPage() {
   // Stable handle to the <div> below, so we can attach the WebGL <canvas>.
   const mountRef = useRef(null);
   // Handle to the dashboard overlay — the render loop writes the population
   // counts into it directly (see the Dashboard section in animate).
   const statsRef = useRef(null);
+
+  // Birth-tuning sliders: refs, not state, because the animate effect
+  // below runs once (mount only) and reads these every frame — a ref's
+  // `.current` is always fresh, where a value captured from React state
+  // in that one-time closure would go stale the moment a slider moved.
+  // Each slider's onChange writes its ref directly and updates its own
+  // numeric readout via the matching *LabelRef (plain DOM, no re-render).
+  const creatureBirthEnergyRef = useRef(CREATURE_BIRTH_ENERGY_DEFAULT);
+  const creatureBirthCooldownRef = useRef(CREATURE_BIRTH_COOLDOWN_DEFAULT);
+  const predatorBirthEnergyRef = useRef(PREDATOR_BIRTH_ENERGY_DEFAULT);
+  const predatorBirthCooldownRef = useRef(PREDATOR_BIRTH_COOLDOWN_DEFAULT);
+  const creatureBirthEnergyLabelRef = useRef(null);
+  const creatureBirthCooldownLabelRef = useRef(null);
+  const predatorBirthEnergyLabelRef = useRef(null);
+  const predatorBirthCooldownLabelRef = useRef(null);
 
   // Runs once, browser-only (Next.js also evaluates this file on the server,
   // where there is no window/document — effects keep the WebGL code safe).
@@ -724,15 +806,28 @@ export default function WorldPage() {
       //   heading   — compass direction (radians) it faces and hops toward.
       const creatures = [];
 
-      // spawnCreature(x, z): build one friendly creature at a spot. Shared
-      // by the initial herd population below AND by reproduction in the
-      // animate loop — a newborn is simply a spawn beside its parent.
-      function spawnCreature(x, z) {
+      // Running totals of every birth, for the dashboard. Independent of
+      // the arrays' current length, which also falls with deaths.
+      let creatureBirths = 0;
+      let predatorBirths = 0;
+
+      // spawnCreature(x, z, opts): build one friendly creature at a spot.
+      // Shared by the initial herd population below, by the eat-and-
+      // duplicate chance, AND by birth in the animate loop — a newborn is
+      // simply a spawn beside its parent with a smaller `growth` and less
+      // `energy` than usual. `opts` is optional so every existing call
+      // (which wants a normal full-grown adult) is unaffected.
+      function spawnCreature(x, z, opts = {}) {
         const group = makeCreature(0x44aa88, 1);
         const heading = Math.random() * Math.PI * 2;
 
-        // Plant the feet on the surface (see FOOT_OFFSET at the top).
-        group.position.set(x, groundHeightAt(x, z) + FOOT_OFFSET, z);
+        // `growth` is 1 for a normal adult, or BABY_GROWTH_START for a
+        // newborn — it scales the whole group AND the foot-planting
+        // offset together, so a half-size baby's feet still land exactly
+        // on the ground instead of floating above it or sinking in.
+        const growth = opts.growth ?? 1;
+        group.scale.setScalar(growth);
+        group.position.set(x, groundHeightAt(x, z) + FOOT_OFFSET * growth, z);
         group.rotation.y = heading; // random facing — no eerie formations
         scene.add(group);
 
@@ -740,7 +835,7 @@ export default function WorldPage() {
         // the SCENE, not to the creature group — the group spins to face
         // each hop's heading, and the bars must not.
         const { bar, energyFill, thirstFill } = makeStatusBars();
-        bar.position.set(x, group.position.y + 1.5, z);
+        bar.position.set(x, group.position.y + 1.5 * growth, z);
         scene.add(bar);
 
         creatures.push({
@@ -754,12 +849,15 @@ export default function WorldPage() {
           // Random first rest so a group never moves in unison.
           restTimer: Math.random() * REST_TIME_MAX,
           // Varied starting meters, so needs arrive at staggered times
-          // instead of everyone starving (or parching) at once.
-          energy: 60 + Math.random() * 40,
+          // instead of everyone starving (or parching) at once — unless
+          // opts specifies a starting energy (a newborn's BABY_ENERGY).
+          energy: opts.energy ?? 60 + Math.random() * 40,
           thirst: 60 + Math.random() * 40,
           dying: false, //       true once a meter hits 0 — fading out
           fadeTimer: 0, //       seconds of fade remaining while dying
           fadeMaterials: null, // every material to fade, filled at death
+          growth, //             1 = full adult size; below 1 = still-growing baby
+          birthCooldown: 0, //   seconds left before this creature can give birth again
         });
       }
 
@@ -811,18 +909,30 @@ export default function WorldPage() {
       // so the death helpers and hop math work identically on both.
       const predators = [];
 
-      // spawnPredator(x, z): build one hunter at a spot. Shared by the
-      // initial spawns below and by reproduction in the animate loop.
-      function spawnPredator(x, z) {
+      // spawnPredator(x, z, opts): build one hunter at a spot. Shared by
+      // the initial spawns below, the eat-and-duplicate chance, AND by
+      // birth in the animate loop — same `opts.growth`/`opts.energy`
+      // pattern as spawnCreature, for a smaller, hungrier newborn.
+      function spawnPredator(x, z, opts = {}) {
         const group = makePredator(0x8b1e3f, 1); // same dark red as the gallery
         const heading = Math.random() * Math.PI * 2;
-        group.position.set(x, groundHeightAt(x, z) + PREDATOR_FOOT_OFFSET, z);
+
+        // See spawnCreature's matching comment: `growth` scales the group
+        // and its foot-planting offset together so newborns stand flush
+        // with the terrain at any size.
+        const growth = opts.growth ?? 1;
+        group.scale.setScalar(growth);
+        group.position.set(
+          x,
+          groundHeightAt(x, z) + PREDATOR_FOOT_OFFSET * growth,
+          z
+        );
         group.rotation.y = heading;
         scene.add(group);
 
         // Identical status bars to the creatures': red hunger, blue thirst.
         const { bar, energyFill, thirstFill } = makeStatusBars();
-        bar.position.set(x, group.position.y + 1.2, z);
+        bar.position.set(x, group.position.y + 1.2 * growth, z);
         scene.add(bar);
 
         predators.push({
@@ -834,12 +944,14 @@ export default function WorldPage() {
           velocity: new THREE.Vector3(0, 0, 0),
           airborne: false,
           restTimer: Math.random() * PREDATOR_REST_MAX,
-          energy: 80 + Math.random() * 20,
+          energy: opts.energy ?? 80 + Math.random() * 20,
           thirst: 60 + Math.random() * 40,
           dying: false,
           fadeTimer: 0,
           fadeMaterials: null,
-          fleeHops: 0, // > 0 while scared: hops left to spend running away
+          fleeHops: 0, //      > 0 while scared: hops left to spend running away
+          growth, //           1 = full adult size; below 1 = still-growing baby
+          birthCooldown: 0, // seconds left before this predator can give birth again
         });
       }
 
@@ -1559,6 +1671,72 @@ export default function WorldPage() {
             c.bar.visible = true;
           }
 
+          // ---- Birth: an ambient population mechanic, independent of
+          // eating ----
+          // Checked every frame (not just between hops) so it triggers
+          // promptly once every condition lines up. The cooldown always
+          // ticks down, whether or not the rest of the condition is met
+          // right now, so it's simply "ready" the instant it hits zero.
+          c.birthCooldown = Math.max(0, c.birthCooldown - dt);
+          if (
+            creatures.length < CREATURE_MAX &&
+            c.energy > creatureBirthEnergyRef.current &&
+            c.birthCooldown <= 0
+          ) {
+            // Needs company: at least 2 OTHER living creatures within the
+            // protection radius — a lone straggler doesn't give birth.
+            // Cheap checks (energy, cooldown, population cap) already ran
+            // above, so this O(n) neighbor scan only happens for animals
+            // that could actually qualify.
+            let companions = 0;
+            for (const other of creatures) {
+              if (other === c || other.dying) continue;
+              const dx = other.group.position.x - body.position.x;
+              const dz = other.group.position.z - body.position.z;
+              if (dx * dx + dz * dz <= CREATURE_BIRTH_PROTECTION_RADIUS ** 2) {
+                companions++;
+                if (companions >= 2) break; // enough to qualify already
+              }
+            }
+
+            // Needs safety too: no predator within the safe radius. Only
+            // bother checking once company is confirmed.
+            let predatorNearby = false;
+            if (companions >= 2) {
+              for (const predator of predators) {
+                if (predator.dying) continue;
+                const dx = predator.group.position.x - body.position.x;
+                const dz = predator.group.position.z - body.position.z;
+                if (
+                  dx * dx + dz * dz <=
+                  CREATURE_BIRTH_PREDATOR_SAFE_RADIUS ** 2
+                ) {
+                  predatorNearby = true;
+                  break;
+                }
+              }
+            }
+
+            if (companions >= 2 && !predatorNearby) {
+              c.energy = BIRTH_PARENT_ENERGY_AFTER;
+              c.birthCooldown = creatureBirthCooldownRef.current;
+              creatureBirths++;
+              // The newborn lands right beside its parent, small and
+              // hungry — spawnCreature's opts.growth/opts.energy handle
+              // the smaller size and lower starting meter.
+              spawnCreature(
+                body.position.x + (Math.random() - 0.5) * 2,
+                body.position.z + (Math.random() - 0.5) * 2,
+                { energy: BABY_ENERGY, growth: BABY_GROWTH_START }
+              );
+              spawnSparkle(
+                body.position.x,
+                body.position.y + 1.6,
+                body.position.z
+              );
+            }
+          }
+
           if (!c.airborne) {
             // ---- Standing: count down the rest, then launch a hop ----
             c.restTimer -= dt;
@@ -1720,6 +1898,14 @@ export default function WorldPage() {
                 );
                 foods.splice(f, 1);
 
+                // ---- Baby growth: eating grows a baby toward full size ----
+                // A no-op once growth reaches 1 (a normal adult, or a baby
+                // that has already finished growing up).
+                if (c.growth < 1) {
+                  c.growth = Math.min(1, c.growth + BABY_GROWTH_PER_MEAL);
+                  body.scale.setScalar(c.growth);
+                }
+
                 // A meal is also when reproduction can happen: 10% per
                 // food eaten — DOUBLED while the herd is struggling
                 // (below CREATURE_BOOST_BELOW), and 0% at the cap. The
@@ -1757,8 +1943,11 @@ export default function WorldPage() {
             // Landing check. Only land while FALLING (velocity.y <= 0):
             // hopping uphill, the ground ahead can be above us while we're
             // still rising, and that shouldn't count as touching down.
+            // The foot offset scales with growth so a still-growing baby's
+            // (shorter) legs still plant exactly on the surface.
             const groundY =
-              groundHeightAt(body.position.x, body.position.z) + FOOT_OFFSET;
+              groundHeightAt(body.position.x, body.position.z) +
+              FOOT_OFFSET * c.growth;
             if (c.velocity.y <= 0 && body.position.y <= groundY) {
               body.position.y = groundY; // snap the feet onto the surface
               c.velocity.set(0, 0, 0); // the ground absorbs all momentum
@@ -1775,10 +1964,12 @@ export default function WorldPage() {
 
           // ---- Energy bar: follow the creature, face the camera ----
           // The bar hovers above the body and copies the camera's rotation
-          // every frame ("billboarding") so it's always read head-on.
+          // every frame ("billboarding") so it's always read head-on. The
+          // hover height scales with growth too, so a baby's bar doesn't
+          // float unnaturally high above its smaller body.
           c.bar.position.set(
             body.position.x,
-            body.position.y + 1.5,
+            body.position.y + 1.5 * c.growth,
             body.position.z
           );
           c.bar.quaternion.copy(camera.quaternion);
@@ -1823,6 +2014,34 @@ export default function WorldPage() {
           } else {
             body.visible = true;
             p.bar.visible = true;
+          }
+
+          // ---- Birth: same mechanic as the creatures, minus the company/
+          // safety checks ----
+          // Predators are solitary hunters (no herd to require company
+          // from, and no predator of their own to watch out for), so
+          // clearing the energy threshold and cooldown is enough on its
+          // own. See the creatures' Birth section above for the full
+          // rationale.
+          p.birthCooldown = Math.max(0, p.birthCooldown - dt);
+          if (
+            predators.length < PREDATOR_MAX &&
+            p.energy > predatorBirthEnergyRef.current &&
+            p.birthCooldown <= 0
+          ) {
+            p.energy = BIRTH_PARENT_ENERGY_AFTER;
+            p.birthCooldown = predatorBirthCooldownRef.current;
+            predatorBirths++;
+            spawnPredator(
+              body.position.x + (Math.random() - 0.5) * 2,
+              body.position.z + (Math.random() - 0.5) * 2,
+              { energy: BABY_ENERGY, growth: BABY_GROWTH_START }
+            );
+            spawnSparkle(
+              body.position.x,
+              body.position.y + 1.4,
+              body.position.z
+            );
           }
 
           if (!p.airborne) {
@@ -1940,6 +2159,12 @@ export default function WorldPage() {
                   startDying(prey);
                   p.energy = Math.min(100, p.energy + PREY_ENERGY);
 
+                  // ---- Baby growth: same rule as the creatures ----
+                  if (p.growth < 1) {
+                    p.growth = Math.min(1, p.growth + BABY_GROWTH_PER_MEAL);
+                    body.scale.setScalar(p.growth);
+                  }
+
                   // A successful hunt can afford a copy: 30% per creature
                   // eaten — doubled while the pack is nearly gone (below
                   // PREDATOR_BOOST_BELOW), 0% at the cap.
@@ -1983,6 +2208,12 @@ export default function WorldPage() {
                     p.energy + foods[f].userData.energy
                   );
                   foods.splice(f, 1);
+
+                  // ---- Baby growth: same rule as the creatures ----
+                  if (p.growth < 1) {
+                    p.growth = Math.min(1, p.growth + BABY_GROWTH_PER_MEAL);
+                    body.scale.setScalar(p.growth);
+                  }
                   break; // one pellet per hop
                 }
               }
@@ -1997,9 +2228,10 @@ export default function WorldPage() {
               p.thirst = 100;
             }
 
+            // Scaled by growth, same reasoning as the creatures' groundY.
             const groundY =
               groundHeightAt(body.position.x, body.position.z) +
-              PREDATOR_FOOT_OFFSET;
+              PREDATOR_FOOT_OFFSET * p.growth;
             if (p.velocity.y <= 0 && body.position.y <= groundY) {
               body.position.y = groundY;
               p.velocity.set(0, 0, 0);
@@ -2013,7 +2245,7 @@ export default function WorldPage() {
           // Bars: follow and billboard, exactly like the creatures'.
           p.bar.position.set(
             body.position.x,
-            body.position.y + 1.2,
+            body.position.y + 1.2 * p.growth,
             body.position.z
           );
           p.bar.quaternion.copy(camera.quaternion);
@@ -2049,11 +2281,13 @@ export default function WorldPage() {
         // ---- Dashboard ----
         // Written straight into the DOM each frame. Going through React
         // state instead would re-render the component 60 times a second
-        // for three numbers — textContent is the right tool here.
+        // for three numbers — textContent is the right tool here. Births
+        // are running totals (creatureBirths/predatorBirths), separate
+        // from the arrays' current length, which deaths also shrink.
         if (statsRef.current) {
           statsRef.current.textContent =
-            `creatures ${creatures.length} · ` +
-            `predators ${predators.length} · ` +
+            `creatures ${creatures.length} (${creatureBirths} born) · ` +
+            `predators ${predators.length} (${predatorBirths} born) · ` +
             `food ${foods.length}`;
         }
 
@@ -2207,6 +2441,82 @@ export default function WorldPage() {
           fontSize: 13,
         }}
       />
+
+      {/* Birth settings: sliders for the energy threshold and cooldown
+          each species needs before it can give birth (see the Birth
+          section in animate). Like the Menu button, this panel IS
+          clickable (no pointerEvents: none) — free the pointer with Esc
+          first if the mouse is currently locked into looking around. */}
+      <div
+        style={{
+          position: "fixed",
+          top: 16,
+          right: 16,
+          display: "flex",
+          flexDirection: "column",
+          gap: 10,
+          color: "rgba(255, 255, 255, 0.9)",
+          background: "rgba(0, 0, 0, 0.45)",
+          padding: "10px 14px",
+          borderRadius: 8,
+          fontFamily: "system-ui, sans-serif",
+          fontSize: 12,
+        }}
+      >
+        <div style={{ fontSize: 13, fontWeight: 600 }}>Birth settings</div>
+        <BirthSlider
+          label="Creature birth energy"
+          min={50}
+          max={100}
+          step={1}
+          defaultValue={CREATURE_BIRTH_ENERGY_DEFAULT}
+          labelRef={creatureBirthEnergyLabelRef}
+          onChange={(event) => {
+            const value = Number(event.target.value);
+            creatureBirthEnergyRef.current = value;
+            creatureBirthEnergyLabelRef.current.textContent = value;
+          }}
+        />
+        <BirthSlider
+          label="Creature birth cooldown (s)"
+          min={5}
+          max={90}
+          step={1}
+          defaultValue={CREATURE_BIRTH_COOLDOWN_DEFAULT}
+          labelRef={creatureBirthCooldownLabelRef}
+          onChange={(event) => {
+            const value = Number(event.target.value);
+            creatureBirthCooldownRef.current = value;
+            creatureBirthCooldownLabelRef.current.textContent = value;
+          }}
+        />
+        <BirthSlider
+          label="Predator birth energy"
+          min={50}
+          max={100}
+          step={1}
+          defaultValue={PREDATOR_BIRTH_ENERGY_DEFAULT}
+          labelRef={predatorBirthEnergyLabelRef}
+          onChange={(event) => {
+            const value = Number(event.target.value);
+            predatorBirthEnergyRef.current = value;
+            predatorBirthEnergyLabelRef.current.textContent = value;
+          }}
+        />
+        <BirthSlider
+          label="Predator birth cooldown (s)"
+          min={5}
+          max={120}
+          step={1}
+          defaultValue={PREDATOR_BIRTH_COOLDOWN_DEFAULT}
+          labelRef={predatorBirthCooldownLabelRef}
+          onChange={(event) => {
+            const value = Number(event.target.value);
+            predatorBirthCooldownRef.current = value;
+            predatorBirthCooldownLabelRef.current.textContent = value;
+          }}
+        />
+      </div>
 
       {/* Controls hint, tucked into the bottom-left corner. */}
       <div
