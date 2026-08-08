@@ -136,6 +136,13 @@ const PREDATOR_BOOST_BELOW = 3;
 const TERRAIN_SIZE = 240; //    world units on each side
 const TERRAIN_SEGMENTS = 64; // grid squares along each side
 
+// Water: one flat translucent plane at this height covers the whole map.
+// Wherever the terrain dips below it reads as water — the deep valleys
+// become LAKES, and a channel carved through the heightfield becomes the
+// RIVER. Land above the plane simply hides it.
+const WATER_LEVEL = -1.4;
+const RIVER_WIDTH = 9; // how far the river's carving reaches from its centerline
+
 // ---------------------------------------------------------------------------
 // Physics tuning for the creatures' hops
 // ---------------------------------------------------------------------------
@@ -179,7 +186,19 @@ const FOOD_ENERGY_YELLOW = FOOD_ENERGY * 1.5; // 45 — a lucky find
 const FOOD_SPAWN_INTERVAL = 1.0; // seconds between mushroom CLUMPS sprouting
 const FOOD_MAX = 70; //            mushrooms on the ground never exceed this
 const EAT_DISTANCE = 1.2; //       how close counts as "touching" a food
-const DEATH_FADE_TIME = 1.5; //    seconds to fade out after energy hits 0
+const DEATH_FADE_TIME = 1.5; //    seconds to fade out after a meter hits 0
+
+// ---------------------------------------------------------------------------
+// Thirst — the second survival meter
+// ---------------------------------------------------------------------------
+// Mirrors hunger but drains a bit faster (~35%), so between meals animals
+// are regularly pulled to the lakes and river. Wading into the shallows
+// refills thirst completely. Hitting 0 is as fatal as starving.
+const THIRSTY_THRESHOLD = 60; //     below this, go find water
+const THIRST_IDLE_DRAIN = 0.55; //   creatures: thirst/sec standing
+const THIRST_MOVE_DRAIN = 2.0; //    creatures: EXTRA thirst/sec while airborne
+const PREDATOR_THIRST_IDLE_DRAIN = 0.35; // predators sweat less, like energy
+const PREDATOR_THIRST_MOVE_DRAIN = 1.35;
 
 // ---------------------------------------------------------------------------
 // Herding tuning
@@ -214,9 +233,10 @@ const PREDATOR_REST_MAX = 1.0;
 // ones: its feet end ~1.26 units below the group origin (vs 1.45), so it
 // needs its own planting offset.
 const PREDATOR_FOOT_OFFSET = 1.26;
-// Violet fill for predator energy bars — tells hunter from hunted at a
-// glance (creature bars sweep green -> red with their energy level).
-const PREDATOR_BAR_COLOR = 0xcc44dd;
+// Predators hop noticeably — but not hopelessly — faster than creatures'
+// HOP_FORWARD_SPEED of 3.5. About 20%: enough to close on a straight-line
+// chase, not enough to make every hunt a foregone sprint.
+const PREDATOR_HOP_FORWARD_SPEED = 4.3;
 // The kill: a mid-pounce predator that comes this close to a living
 // creature eats it — the prey dies on the spot, the predator refuels.
 const CATCH_DISTANCE = 1.3;
@@ -332,8 +352,26 @@ export default function WorldPage() {
 
         const jitter = (Math.random() - 0.5) * 0.7;
 
-        vertexHeights[i] = hills + jitter;
-        positions.setY(i, vertexHeights[i]);
+        let y = hills + jitter;
+
+        // ---- Carve the river ----
+        // The river's centerline meanders across the whole map, following
+        // a gentle sine of z. Within RIVER_WIDTH of the centerline the
+        // terrain is pressed down toward a channel floor below the water
+        // level — hardest at the center (t=1), feathering to nothing at
+        // the banks (t=0). Squaring t keeps the banks soft. Math.min
+        // guarantees carving only ever LOWERS ground, so a valley the
+        // river crosses stays a valley.
+        const riverCenterX = Math.sin(z * 0.025) * 30;
+        const distToRiver = Math.abs(x - riverCenterX);
+        if (distToRiver < RIVER_WIDTH) {
+          const t = 1 - distToRiver / RIVER_WIDTH;
+          const channelFloor = WATER_LEVEL - 1.6;
+          y = Math.min(y, y * (1 - t * t) + channelFloor * (t * t));
+        }
+
+        vertexHeights[i] = y;
+        positions.setY(i, y);
       }
 
       // The plane's normals still say "perfectly flat" — recompute them so
@@ -429,6 +467,54 @@ export default function WorldPage() {
           return h00 + (h10 - h00) * tx + (h01 - h00) * tz;
         }
         return h11 + (h01 - h11) * (1 - tx) + (h10 - h11) * (1 - tz);
+      }
+
+      // =====================================================================
+      // Water — one plane makes every lake and the river
+      // =====================================================================
+      // A translucent blue sheet at WATER_LEVEL across the whole map. The
+      // terrain does the shaping: wherever it dips below the sheet you see
+      // water (lakes in the deep valleys, the river in its carved channel),
+      // and wherever land rises above, the sheet is hidden inside the hill.
+      const water = new THREE.Mesh(
+        new THREE.PlaneGeometry(TERRAIN_SIZE, TERRAIN_SIZE),
+        new THREE.MeshStandardMaterial({
+          color: 0x3d7fc4,
+          transparent: true,
+          opacity: 0.75, // see a hint of the lakebed through the surface
+        })
+      );
+      water.rotation.x = -Math.PI / 2; // lie flat, facing up
+      water.position.y = WATER_LEVEL;
+      scene.add(water);
+
+      // Drink targets: a coarse list of clearly-submerged terrain vertices
+      // (every 5th one, comfortably below the surface). Thirsty animals
+      // scan this list to aim their hops — a few dozen points is plenty,
+      // since the actual DRINK happens at whatever shoreline they reach.
+      const waterSpots = [];
+      for (let i = 0; i < positions.count; i += 5) {
+        if (vertexHeights[i] < WATER_LEVEL - 0.2) {
+          waterSpots.push({ x: positions.getX(i), z: positions.getZ(i) });
+        }
+      }
+
+      // The compass heading from a point toward the nearest water. Same
+      // squared-distance scan used everywhere else.
+      function headingToNearestWater(fromX, fromZ) {
+        let best = null;
+        let bestDistSq = Infinity;
+        for (const spot of waterSpots) {
+          const dx = spot.x - fromX;
+          const dz = spot.z - fromZ;
+          const distSq = dx * dx + dz * dz;
+          if (distSq < bestDistSq) {
+            bestDistSq = distSq;
+            best = spot;
+          }
+        }
+        if (!best) return null;
+        return Math.atan2(best.x - fromX, best.z - fromZ);
       }
 
       // =====================================================================
@@ -544,35 +630,46 @@ export default function WorldPage() {
       for (let i = 0; i < 4; i++) spawnFoodClump();
 
       // =====================================================================
-      // Energy bars — a tiny HUD bar floating above each creature
+      // Status bars — hunger (red) stacked over thirst (blue)
       // =====================================================================
-      // Two flat rectangles: a dark backing plate and a colored fill.
-      // MeshBasicMaterial ignores all lighting, so the bar stays uniformly
-      // bright and readable from any angle — like UI, not like an object.
+      // Two tiny meters in one floating group, used identically by
+      // creatures and predators. Each row is a dark backing plate plus a
+      // colored fill. MeshBasicMaterial ignores all lighting, so the bars
+      // stay uniformly bright and readable from any angle — UI, not object.
       //
-      // The fill's geometry is shifted so its origin sits at its LEFT edge.
-      // Scaling x then shrinks the bar toward the left like a real meter;
-      // without the shift it would deflate from both ends toward the middle.
-      function makeEnergyBar() {
+      // The fill geometry is shifted so its origin sits at its LEFT edge:
+      // scaling x then shrinks the bar toward the left like a real meter,
+      // instead of deflating from both ends toward the middle.
+      function makeStatusBars() {
         const bar = new THREE.Group();
 
-        const back = new THREE.Mesh(
-          new THREE.PlaneGeometry(0.95, 0.16),
-          new THREE.MeshBasicMaterial({ color: 0x1c1c1c })
-        );
-
-        const fillGeometry = new THREE.PlaneGeometry(0.88, 0.1);
+        const backGeometry = new THREE.PlaneGeometry(0.95, 0.14);
+        const fillGeometry = new THREE.PlaneGeometry(0.88, 0.09);
         fillGeometry.translate(0.44, 0, 0); // move origin to the left edge
-        const fill = new THREE.Mesh(
-          fillGeometry,
-          new THREE.MeshBasicMaterial({ color: 0x44dd44 })
-        );
-        // Anchor the left edge where the backing's left edge is, and float
-        // 0.01 in front of the backing so the two planes never z-fight.
-        fill.position.set(-0.44, 0, 0.01);
 
-        bar.add(back, fill);
-        return { bar, fill };
+        const rows = [
+          { y: 0.09, color: 0xe04545 }, //  top row: hunger/energy — RED
+          { y: -0.09, color: 0x3f8fe6 }, // bottom row: thirst — BLUE
+        ];
+        const fills = [];
+        for (const row of rows) {
+          const back = new THREE.Mesh(
+            backGeometry,
+            new THREE.MeshBasicMaterial({ color: 0x1c1c1c })
+          );
+          back.position.y = row.y;
+          const fill = new THREE.Mesh(
+            fillGeometry,
+            new THREE.MeshBasicMaterial({ color: row.color })
+          );
+          // Left edge anchored to the backing's left edge; 0.01 in front
+          // so the two planes never z-fight.
+          fill.position.set(-0.44, row.y, 0.01);
+          bar.add(back, fill);
+          fills.push(fill);
+        }
+
+        return { bar, energyFill: fills[0], thirstFill: fills[1] };
       }
 
       // =====================================================================
@@ -636,26 +733,28 @@ export default function WorldPage() {
         group.rotation.y = heading; // random facing — no eerie formations
         scene.add(group);
 
-        // Every creature gets its own energy bar. The bar is added to the
-        // SCENE, not to the creature group — the group spins to face each
-        // hop's heading, and the bar must not.
-        const { bar, fill } = makeEnergyBar();
+        // Every creature gets its own status bars. The bars are added to
+        // the SCENE, not to the creature group — the group spins to face
+        // each hop's heading, and the bars must not.
+        const { bar, energyFill, thirstFill } = makeStatusBars();
         bar.position.set(x, group.position.y + 1.5, z);
         scene.add(bar);
 
         creatures.push({
           group,
           bar,
-          fill,
+          energyFill,
+          thirstFill,
           heading,
           velocity: new THREE.Vector3(0, 0, 0),
           airborne: false,
           // Random first rest so a group never moves in unison.
           restTimer: Math.random() * REST_TIME_MAX,
-          // Varied starting energy, so hunger arrives at staggered times
-          // instead of everyone starving at once.
+          // Varied starting meters, so needs arrive at staggered times
+          // instead of everyone starving (or parching) at once.
           energy: 60 + Math.random() * 40,
-          dying: false, //       true once energy hits 0 — fading out
+          thirst: 60 + Math.random() * 40,
+          dying: false, //       true once a meter hits 0 — fading out
           fadeTimer: 0, //       seconds of fade remaining while dying
           fadeMaterials: null, // every material to fade, filled at death
         });
@@ -677,6 +776,7 @@ export default function WorldPage() {
         if (herdCenters.some((h) => Math.hypot(h.x - hx, h.z - hz) < 40)) {
           continue; // too close to another herd
         }
+        if (groundHeightAt(hx, hz) < WATER_LEVEL + 0.3) continue; // not in a lake
         herdCenters.push({ x: hx, z: hz });
       }
       while (herdCenters.length < HERD_COUNT) {
@@ -717,22 +817,22 @@ export default function WorldPage() {
         group.rotation.y = heading;
         scene.add(group);
 
-        // Same bar design as the creatures, recolored violet at creation —
-        // predator bars never change hue, only length.
-        const { bar, fill } = makeEnergyBar();
-        fill.material.color.setHex(PREDATOR_BAR_COLOR);
+        // Identical status bars to the creatures': red hunger, blue thirst.
+        const { bar, energyFill, thirstFill } = makeStatusBars();
         bar.position.set(x, group.position.y + 1.2, z);
         scene.add(bar);
 
         predators.push({
           group,
           bar,
-          fill,
+          energyFill,
+          thirstFill,
           heading,
           velocity: new THREE.Vector3(0, 0, 0),
           airborne: false,
           restTimer: Math.random() * PREDATOR_REST_MAX,
           energy: 80 + Math.random() * 20,
+          thirst: 60 + Math.random() * 40,
           dying: false,
           fadeTimer: 0,
           fadeMaterials: null,
@@ -1378,25 +1478,29 @@ export default function WorldPage() {
             continue; // the dying don't hop, drain, or eat
           }
 
-          // ---- Energy drain ----
+          // ---- Meter drain: hunger and thirst ----
           // A constant trickle just for being alive, plus a surcharge while
           // airborne: moving costs more than resting. (Drain rates are in
-          // energy-per-SECOND, so multiplying by dt gives this frame's cut.)
+          // units-per-SECOND, so multiplying by dt gives this frame's cut.)
+          // Thirst uses its own, slightly faster rates.
           c.energy -=
             (ENERGY_IDLE_DRAIN + (c.airborne ? ENERGY_MOVE_DRAIN : 0)) * dt;
+          c.thirst -=
+            (THIRST_IDLE_DRAIN + (c.airborne ? THIRST_MOVE_DRAIN : 0)) * dt;
 
-          // ---- Death begins (see the startDying helper) ----
-          if (c.energy <= 0) {
+          // ---- Death begins: either meter empty is fatal ----
+          if (c.energy <= 0 || c.thirst <= 0) {
             startDying(c);
             continue;
           }
 
           const hungry = c.energy < HUNGRY_THRESHOLD;
+          const thirsty = c.thirst < THIRSTY_THRESHOLD;
 
           // ---- Critical warning: flash on and off ----
           // Integer-dividing the clock into 125ms slots and checking
           // odd/even gives a steady 4-blinks-per-second strobe.
-          if (c.energy < CRITICAL_THRESHOLD) {
+          if (c.energy < CRITICAL_THRESHOLD || c.thirst < CRITICAL_THRESHOLD) {
             const blinkOn = Math.floor(now / 125) % 2 === 0;
             body.visible = blinkOn;
             c.bar.visible = blinkOn;
@@ -1409,7 +1513,18 @@ export default function WorldPage() {
             // ---- Standing: count down the rest, then launch a hop ----
             c.restTimer -= dt;
             if (c.restTimer <= 0) {
-              if (hungry && foods.length > 0) {
+              // When hunger AND thirst both call, the LOWER meter is the
+              // more urgent need and wins the hop.
+              const wantsWaterMost =
+                thirsty && (!hungry || c.thirst <= c.energy);
+
+              if (wantsWaterMost && waterSpots.length > 0) {
+                // ---- Thirsty: aim the hop at the nearest water ----
+                c.heading = headingToNearestWater(
+                  body.position.x,
+                  body.position.z
+                );
+              } else if (hungry && foods.length > 0) {
                 // ---- Hungry: aim the hop at the nearest food ----
                 // Compare SQUARED distances — the nearest food by squared
                 // distance is also nearest by real distance, and skipping
@@ -1576,6 +1691,19 @@ export default function WorldPage() {
               }
             }
 
+            // ---- Drinking: reaching the shallows refills thirst ----
+            // "In the water" is simply "the ground under me is below the
+            // water plane" — the first ankle-deep step at the shoreline
+            // counts, so drinkers wade in barely at all before turning
+            // back. One touch is a good long drink: straight to full.
+            if (
+              c.thirst < 100 &&
+              groundHeightAt(body.position.x, body.position.z) <
+                WATER_LEVEL + 0.15
+            ) {
+              c.thirst = 100;
+            }
+
             // Landing check. Only land while FALLING (velocity.y <= 0):
             // hopping uphill, the ground ahead can be above us while we're
             // still rising, and that shouldn't count as touching down.
@@ -1585,12 +1713,13 @@ export default function WorldPage() {
               body.position.y = groundY; // snap the feet onto the surface
               c.velocity.set(0, 0, 0); // the ground absorbs all momentum
               c.airborne = false;
-              // Hungry creatures barely pause between hops — visible urgency
+              // Needy creatures barely pause between hops — visible urgency
               // (and their only hope of out-hopping the drain).
-              c.restTimer = hungry
-                ? 0.2 + Math.random() * 0.4
-                : REST_TIME_MIN +
-                  Math.random() * (REST_TIME_MAX - REST_TIME_MIN);
+              c.restTimer =
+                hungry || thirsty
+                  ? 0.2 + Math.random() * 0.4
+                  : REST_TIME_MIN +
+                    Math.random() * (REST_TIME_MAX - REST_TIME_MIN);
             }
           }
 
@@ -1603,11 +1732,10 @@ export default function WorldPage() {
             body.position.z
           );
           c.bar.quaternion.copy(camera.quaternion);
-          // The fill's origin is its left edge, so scale.x IS the meter.
+          // Each fill's origin is its left edge, so scale.x IS the meter.
           // (Tiny floor because a scale of exactly 0 breaks matrix math.)
-          c.fill.scale.x = Math.max(c.energy / 100, 0.001);
-          // Color slides along the hue wheel: 0.33 (green) down to 0 (red).
-          c.fill.material.color.setHSL(0.33 * (c.energy / 100), 0.85, 0.5);
+          c.energyFill.scale.x = Math.max(c.energy / 100, 0.001);
+          c.thirstFill.scale.x = Math.max(c.thirst / 100, 0.001);
         }
 
         // ---- Predator update: same physics, different instincts ----
@@ -1626,14 +1754,19 @@ export default function WorldPage() {
 
           p.energy -=
             (PREDATOR_IDLE_DRAIN + (p.airborne ? PREDATOR_MOVE_DRAIN : 0)) * dt;
+          p.thirst -=
+            (PREDATOR_THIRST_IDLE_DRAIN +
+              (p.airborne ? PREDATOR_THIRST_MOVE_DRAIN : 0)) *
+            dt;
 
-          if (p.energy <= 0) {
+          // Either meter empty is fatal, same as the creatures.
+          if (p.energy <= 0 || p.thirst <= 0) {
             startDying(p);
             continue;
           }
 
           // Critical flash — same 4-per-second strobe as the creatures.
-          if (p.energy < CRITICAL_THRESHOLD) {
+          if (p.energy < CRITICAL_THRESHOLD || p.thirst < CRITICAL_THRESHOLD) {
             const blinkOn = Math.floor(now / 125) % 2 === 0;
             body.visible = blinkOn;
             p.bar.visible = blinkOn;
@@ -1654,6 +1787,17 @@ export default function WorldPage() {
                 p.heading = Math.atan2(
                   body.position.x - player.position.x,
                   body.position.z - player.position.z
+                );
+              } else if (
+                p.thirst < THIRSTY_THRESHOLD &&
+                (p.energy >= PREDATOR_HUNT_BELOW || p.thirst <= p.energy) &&
+                waterSpots.length > 0
+              ) {
+                // ---- Thirsty: water outranks the hunt when it's the
+                // lower meter (or when there's no appetite anyway) ----
+                p.heading = headingToNearestWater(
+                  body.position.x,
+                  body.position.z
                 );
               } else if (p.energy >= PREDATOR_HUNT_BELOW) {
                 // ---- Sated: energy is comfortable, so just amble ----
@@ -1715,10 +1859,12 @@ export default function WorldPage() {
               }
               body.rotation.y = p.heading;
 
+              // Predators launch with their own, faster forward speed —
+              // the ~20% edge that lets a chase actually close.
               p.velocity.set(
-                Math.sin(p.heading) * HOP_FORWARD_SPEED,
+                Math.sin(p.heading) * PREDATOR_HOP_FORWARD_SPEED,
                 HOP_UP_SPEED,
-                Math.cos(p.heading) * HOP_FORWARD_SPEED
+                Math.cos(p.heading) * PREDATOR_HOP_FORWARD_SPEED
               );
               p.airborne = true;
             }
@@ -1792,6 +1938,15 @@ export default function WorldPage() {
               }
             }
 
+            // ---- Drinking: same shoreline rule as the creatures ----
+            if (
+              p.thirst < 100 &&
+              groundHeightAt(body.position.x, body.position.z) <
+                WATER_LEVEL + 0.15
+            ) {
+              p.thirst = 100;
+            }
+
             const groundY =
               groundHeightAt(body.position.x, body.position.z) +
               PREDATOR_FOOT_OFFSET;
@@ -1805,16 +1960,15 @@ export default function WorldPage() {
             }
           }
 
-          // Bar: follow and billboard, exactly like the creatures' bars.
-          // Length shows energy; the violet color was fixed at creation,
-          // so there's no per-frame recolor.
+          // Bars: follow and billboard, exactly like the creatures'.
           p.bar.position.set(
             body.position.x,
             body.position.y + 1.2,
             body.position.z
           );
           p.bar.quaternion.copy(camera.quaternion);
-          p.fill.scale.x = Math.max(p.energy / 100, 0.001);
+          p.energyFill.scale.x = Math.max(p.energy / 100, 0.001);
+          p.thirstFill.scale.x = Math.max(p.thirst / 100, 0.001);
         }
 
         // ---- Population floors ----

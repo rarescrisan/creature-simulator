@@ -6,7 +6,13 @@ node_modules/
 out/
 
 # Local environment files
+.env
 .env*.local
+
+# Credentials
+*.pem
+*.key
+credentials.json
 
 # OS cruft
 .DS_Store
